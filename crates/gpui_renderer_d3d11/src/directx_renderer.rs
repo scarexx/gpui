@@ -176,17 +176,32 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+#[derive(Default)]
+struct SharedPipelineStates {
+    alpha_blend: Option<ID3D11BlendState>,
+    subpixel_blend: Option<ID3D11BlendState>,
+    opaque_blend: Option<ID3D11BlendState>,
+    depth_read: Option<ID3D11DepthStencilState>,
+    depth_write: Option<ID3D11DepthStencilState>,
+}
+
+struct PathPipeline {
+    tiles: PipelineState<PathTile>,
+    curves: StructuredBuffer<PathCurve>,
+    paints: StructuredBuffer<PathPaint>,
+}
+
+#[derive(Default)]
 struct DirectXRenderPipelines {
-    shadow_pipeline: PipelineState<Shadow>,
-    quad_pipeline: PipelineState<Quad>,
-    opaque_quad_pipeline: OpaqueQuadPipeline,
-    path_tile_pipeline: PipelineState<PathTile>,
-    path_curves: StructuredBuffer<PathCurve>,
-    path_paints: StructuredBuffer<PathPaint>,
-    underline_pipeline: PipelineState<Underline>,
-    mono_sprites: PipelineState<MonochromeSprite>,
-    subpixel_sprites: PipelineState<SubpixelSprite>,
-    poly_sprites: PipelineState<PolychromeSprite>,
+    states: SharedPipelineStates,
+    shadow_pipeline: Option<PipelineState<Shadow>>,
+    quad_pipeline: Option<PipelineState<Quad>>,
+    opaque_quad_pipeline: Option<OpaqueQuadPipeline>,
+    path_pipeline: Option<PathPipeline>,
+    underline_pipeline: Option<PipelineState<Underline>>,
+    mono_sprites: Option<PipelineState<MonochromeSprite>>,
+    subpixel_sprites: Option<PipelineState<SubpixelSprite>>,
+    poly_sprites: Option<PipelineState<PolychromeSprite>>,
 }
 
 struct DirectXGlobalElements {
@@ -423,8 +438,7 @@ impl D3D11Renderer {
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectX render pipelines")?;
+        let pipelines = DirectXRenderPipelines::default();
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
         Ok(Self {
@@ -713,8 +727,7 @@ impl D3D11Renderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
+        let pipelines = DirectXRenderPipelines::default();
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
@@ -1037,7 +1050,7 @@ impl D3D11Renderer {
     /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
     /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
     fn clear_opaque_quads(
-        &self,
+        &mut self,
         quads: &[Quad],
         depth_scale: f32,
         damage: Option<&Damage>,
@@ -1109,17 +1122,26 @@ impl D3D11Renderer {
         self.draw_opaque_quads(quads, draw_solid)
     }
 
-    fn draw_opaque_quads(&self, quads: &[Quad], draw_solid: bool) -> Result<()> {
+    fn draw_opaque_quads(&mut self, quads: &[Quad], draw_solid: bool) -> Result<()> {
+        let draw_gradients = quads
+            .iter()
+            .any(|quad| quad.background.as_solid().is_none());
+        if quads.is_empty() || !(draw_solid || draw_gradients) {
+            return Ok(());
+        }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.opaque_quad_pipeline.draw(
+        let batch_params_buffer = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        self.pipelines.draw_opaque_quads(
+            &devices.device,
             &devices.device_context,
-            &self.pipelines.quad_pipeline,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            quads,
+            batch_params_buffer,
+            quads.len(),
             draw_solid,
+            draw_gradients,
         )
     }
 
@@ -1186,16 +1208,38 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         let mut shrunk = false;
 
-        shrunk |= self.pipelines.shadow_pipeline.update_buffer(
+        shrunk |= update_optional_pipeline(
+            &mut self.pipelines.shadow_pipeline,
             &devices.device,
             &devices.device_context,
             &scene.shadows,
+            || {
+                PipelineState::new(
+                    &devices.device,
+                    "shadow_pipeline",
+                    ShaderModule::Shadow,
+                    4,
+                    self.pipelines.states.alpha_blend(&devices.device)?,
+                    self.pipelines.states.depth_read(&devices.device)?,
+                )
+            },
         )?;
 
-        shrunk |= self.pipelines.quad_pipeline.update_buffer(
+        shrunk |= update_optional_pipeline(
+            &mut self.pipelines.quad_pipeline,
             &devices.device,
             &devices.device_context,
             &scene.quads,
+            || {
+                PipelineState::new(
+                    &devices.device,
+                    "quad_pipeline",
+                    ShaderModule::Quad,
+                    64,
+                    self.pipelines.states.alpha_blend(&devices.device)?,
+                    self.pipelines.states.depth_read(&devices.device)?,
+                )
+            },
         )?;
 
         if !scene.paths.is_empty() {
@@ -1206,59 +1250,106 @@ impl D3D11Renderer {
                 path.append_to(&mut paints, &mut curves, &mut tiles);
             }
 
-            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
+            let path_pipeline = self
+                .pipelines
+                .get_or_init_path_pipeline(&devices.device)?;
+            shrunk |= path_pipeline.tiles.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &tiles,
             )?;
-            shrunk |= self.pipelines.path_curves.write(
+            shrunk |= path_pipeline.curves.write(
                 &devices.device,
                 &devices.device_context,
                 &curves,
             )?;
-            shrunk |= self.pipelines.path_paints.write(
+            shrunk |= path_pipeline.paints.write(
                 &devices.device,
                 &devices.device_context,
                 &paints,
             )?;
-        } else {
-            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
+        } else if let Some(path_pipeline) = self.pipelines.path_pipeline.as_mut() {
+            shrunk |= path_pipeline.tiles.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &[],
             )?;
             shrunk |=
-                self.pipelines
-                    .path_curves
+                path_pipeline
+                    .curves
                     .write(&devices.device, &devices.device_context, &[])?;
             shrunk |=
-                self.pipelines
-                    .path_paints
+                path_pipeline
+                    .paints
                     .write(&devices.device, &devices.device_context, &[])?;
         }
 
-        shrunk |= self.pipelines.underline_pipeline.update_buffer(
+        shrunk |= update_optional_pipeline(
+            &mut self.pipelines.underline_pipeline,
             &devices.device,
             &devices.device_context,
             &scene.underlines,
+            || {
+                PipelineState::new(
+                    &devices.device,
+                    "underline_pipeline",
+                    ShaderModule::Underline,
+                    4,
+                    self.pipelines.states.alpha_blend(&devices.device)?,
+                    self.pipelines.states.depth_read(&devices.device)?,
+                )
+            },
         )?;
 
-        shrunk |= self.pipelines.mono_sprites.update_buffer(
+        shrunk |= update_optional_pipeline(
+            &mut self.pipelines.mono_sprites,
             &devices.device,
             &devices.device_context,
             &scene.monochrome_sprites,
+            || {
+                PipelineState::new(
+                    &devices.device,
+                    "monochrome_sprite_pipeline",
+                    ShaderModule::MonochromeSprite,
+                    512,
+                    self.pipelines.states.alpha_blend(&devices.device)?,
+                    self.pipelines.states.depth_read(&devices.device)?,
+                )
+            },
         )?;
 
-        shrunk |= self.pipelines.subpixel_sprites.update_buffer(
+        shrunk |= update_optional_pipeline(
+            &mut self.pipelines.subpixel_sprites,
             &devices.device,
             &devices.device_context,
             &scene.subpixel_sprites,
+            || {
+                PipelineState::new(
+                    &devices.device,
+                    "subpixel_sprite_pipeline",
+                    ShaderModule::SubpixelSprite,
+                    512,
+                    self.pipelines.states.subpixel_blend(&devices.device)?,
+                    self.pipelines.states.depth_read(&devices.device)?,
+                )
+            },
         )?;
 
-        shrunk |= self.pipelines.poly_sprites.update_buffer(
+        shrunk |= update_optional_pipeline(
+            &mut self.pipelines.poly_sprites,
             &devices.device,
             &devices.device_context,
             &scene.polychrome_sprites,
+            || {
+                PipelineState::new(
+                    &devices.device,
+                    "polychrome_sprite_pipeline",
+                    ShaderModule::PolychromeSprite,
+                    16,
+                    self.pipelines.states.alpha_blend(&devices.device)?,
+                    self.pipelines.states.depth_read(&devices.device)?,
+                )
+            },
         )?;
 
         if shrunk {
@@ -1278,9 +1369,14 @@ impl D3D11Renderer {
         }
 
         if !scene.paths.is_empty() {
+            let path_pipeline = self
+                .pipelines
+                .path_pipeline
+                .as_ref()
+                .context("path pipeline not initialized")?;
             let buffers = [
-                self.pipelines.path_curves.view.clone(),
-                self.pipelines.path_paints.view.clone(),
+                path_pipeline.curves.view.clone(),
+                path_pipeline.paints.view.clone(),
             ];
             // SAFETY: the immediate context is live and both SRVs belong to this device.
             unsafe {
@@ -1301,7 +1397,12 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.shadow_pipeline.draw_range(
+        let pipeline = self
+            .pipelines
+            .shadow_pipeline
+            .as_ref()
+            .context("shadow pipeline not initialized")?;
+        pipeline.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -1317,7 +1418,12 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
+        let pipeline = self
+            .pipelines
+            .quad_pipeline
+            .as_ref()
+            .context("quad pipeline not initialized")?;
+        pipeline.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -1333,7 +1439,12 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.path_tile_pipeline.draw_range(
+        let pipeline = self
+            .pipelines
+            .path_pipeline
+            .as_ref()
+            .context("path pipeline not initialized")?;
+        pipeline.tiles.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -1349,7 +1460,12 @@ impl D3D11Renderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.underline_pipeline.draw_range(
+        let pipeline = self
+            .pipelines
+            .underline_pipeline
+            .as_ref()
+            .context("underline pipeline not initialized")?;
+        pipeline.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -1373,7 +1489,12 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.mono_sprites.draw_range_with_texture(
+        let pipeline = self
+            .pipelines
+            .mono_sprites
+            .as_ref()
+            .context("monochrome sprite pipeline not initialized")?;
+        pipeline.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
             self.globals
@@ -1399,7 +1520,12 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
+        let pipeline = self
+            .pipelines
+            .subpixel_sprites
+            .as_ref()
+            .context("subpixel sprite pipeline not initialized")?;
+        pipeline.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
             self.globals
@@ -1425,7 +1551,12 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.poly_sprites.draw_range_with_texture(
+        let pipeline = self
+            .pipelines
+            .poly_sprites
+            .as_ref()
+            .context("polychrome sprite pipeline not initialized")?;
+        pipeline.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
             self.globals
@@ -1568,73 +1699,135 @@ impl DirectXResources {
     }
 }
 
-impl DirectXRenderPipelines {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let shadow_pipeline = PipelineState::new(
-            device,
-            "shadow_pipeline",
-            ShaderModule::Shadow,
-            4,
-            create_blend_state(device)?,
-        )?;
-        let quad_pipeline = PipelineState::new(
-            device,
-            "quad_pipeline",
-            ShaderModule::Quad,
-            64,
-            create_blend_state(device)?,
-        )?;
-        let path_tile_pipeline = PipelineState::new(
+impl SharedPipelineStates {
+    fn alpha_blend(&mut self, device: &ID3D11Device) -> Result<ID3D11BlendState> {
+        get_or_create(&mut self.alpha_blend, || create_blend_state(device))
+    }
+
+    fn subpixel_blend(&mut self, device: &ID3D11Device) -> Result<ID3D11BlendState> {
+        get_or_create(&mut self.subpixel_blend, || {
+            create_blend_state_for_subpixel_rendering(device)
+        })
+    }
+
+    fn opaque_blend(&mut self, device: &ID3D11Device) -> Result<ID3D11BlendState> {
+        get_or_create(&mut self.opaque_blend, || create_opaque_blend_state(device))
+    }
+
+    fn depth_read(&mut self, device: &ID3D11Device) -> Result<ID3D11DepthStencilState> {
+        get_or_create(&mut self.depth_read, || {
+            create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)
+        })
+    }
+
+    fn depth_write(&mut self, device: &ID3D11Device) -> Result<ID3D11DepthStencilState> {
+        get_or_create(&mut self.depth_write, || {
+            create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)
+        })
+    }
+}
+
+fn get_or_create<T: Clone>(
+    slot: &mut Option<T>,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if let Some(value) = slot {
+        return Ok(value.clone());
+    }
+    let value = create()?;
+    *slot = Some(value.clone());
+    Ok(value)
+}
+
+fn update_optional_pipeline<T>(
+    slot: &mut Option<PipelineState<T>>,
+    device: &ID3D11Device,
+    device_context: &ID3D11DeviceContext,
+    data: &[T],
+    init: impl FnOnce() -> Result<PipelineState<T>>,
+) -> Result<bool> {
+    if let Some(pipeline) = slot.as_mut() {
+        return pipeline.update_buffer(device, device_context, data);
+    }
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let mut pipeline = init()?;
+    pipeline.update_buffer(device, device_context, data)?;
+    *slot = Some(pipeline);
+    Ok(false)
+}
+
+impl PathPipeline {
+    fn new(
+        device: &ID3D11Device,
+        blend_state: ID3D11BlendState,
+        depth_stencil_state: ID3D11DepthStencilState,
+    ) -> Result<Self> {
+        let tiles = PipelineState::new(
             device,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
-            create_blend_state(device)?,
+            blend_state,
+            depth_stencil_state,
         )?;
-        let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
-        let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
-        let underline_pipeline = PipelineState::new(
-            device,
-            "underline_pipeline",
-            ShaderModule::Underline,
-            4,
-            create_blend_state(device)?,
-        )?;
-        let mono_sprites = PipelineState::new(
-            device,
-            "monochrome_sprite_pipeline",
-            ShaderModule::MonochromeSprite,
-            512,
-            create_blend_state(device)?,
-        )?;
-        let subpixel_sprites = PipelineState::new(
-            device,
-            "subpixel_sprite_pipeline",
-            ShaderModule::SubpixelSprite,
-            512,
-            create_blend_state_for_subpixel_rendering(device)?,
-        )?;
-        let poly_sprites = PipelineState::new(
-            device,
-            "polychrome_sprite_pipeline",
-            ShaderModule::PolychromeSprite,
-            16,
-            create_blend_state(device)?,
-        )?;
-        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
-
+        let curves = StructuredBuffer::new(device, "path_curves", 256)?;
+        let paints = StructuredBuffer::new(device, "path_paints", 64)?;
         Ok(Self {
-            shadow_pipeline,
-            quad_pipeline,
-            opaque_quad_pipeline,
-            path_tile_pipeline,
-            path_curves,
-            path_paints,
-            underline_pipeline,
-            mono_sprites,
-            subpixel_sprites,
-            poly_sprites,
+            tiles,
+            curves,
+            paints,
         })
+    }
+}
+
+impl DirectXRenderPipelines {
+    fn get_or_init_path_pipeline(&mut self, device: &ID3D11Device) -> Result<&mut PathPipeline> {
+        if self.path_pipeline.is_none() {
+            self.path_pipeline = Some(PathPipeline::new(
+                device,
+                self.states.alpha_blend(device)?,
+                self.states.depth_read(device)?,
+            )?);
+        }
+        Ok(self
+            .path_pipeline
+            .as_mut()
+            .expect("path pipeline was just initialized"))
+    }
+
+    fn draw_opaque_quads(
+        &mut self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        batch_params_buffer: &ID3D11Buffer,
+        quad_count: usize,
+        draw_solid: bool,
+        draw_gradients: bool,
+    ) -> Result<()> {
+        let quad_pipeline = self
+            .quad_pipeline
+            .as_ref()
+            .context("quad pipeline not initialized")?;
+        if self.opaque_quad_pipeline.is_none() {
+            self.opaque_quad_pipeline = Some(OpaqueQuadPipeline::new(
+                self.states.opaque_blend(device)?,
+                self.states.depth_write(device)?,
+            ));
+        }
+        self.opaque_quad_pipeline
+            .as_mut()
+            .expect("opaque quad pipeline was just initialized")
+            .draw(
+                device,
+                device_context,
+                quad_pipeline,
+                batch_params_buffer,
+                quad_count,
+                draw_solid,
+                draw_gradients,
+            )
     }
 }
 
@@ -1846,6 +2039,7 @@ impl<T> PipelineState<T> {
         shader_module: ShaderModule,
         buffer_size: usize,
         blend_state: ID3D11BlendState,
+        depth_stencil_state: ID3D11DepthStencilState,
     ) -> Result<Self> {
         let vertex =
             create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
@@ -1857,7 +2051,7 @@ impl<T> PipelineState<T> {
             fragment,
             instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
-            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+            depth_stencil_state,
         })
     }
 
@@ -1936,82 +2130,104 @@ impl<T> PipelineState<T> {
     }
 }
 
+struct ShaderPair {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+}
+
+impl ShaderPair {
+    fn new(device: &ID3D11Device, module: ShaderModule) -> Result<Self> {
+        let vertex = create_vertex_shader(device, shader_bytes(module, ShaderStage::Vertex)?)?;
+        let fragment =
+            create_fragment_shader(device, shader_bytes(module, ShaderStage::Fragment)?)?;
+        Ok(Self { vertex, fragment })
+    }
+}
+
+fn get_or_init_shaders<'a>(
+    slot: &'a mut Option<ShaderPair>,
+    device: &ID3D11Device,
+    module: ShaderModule,
+) -> Result<&'a ShaderPair> {
+    if slot.is_none() {
+        *slot = Some(ShaderPair::new(device, module)?);
+    }
+    Ok(slot.as_ref().expect("shader pair was just initialized"))
+}
+
 /// Draws opaque rectangles ahead of everything else, writing depth so that
 /// later passes skip the pixels they cover.
 struct OpaqueQuadPipeline {
-    vertex: ID3D11VertexShader,
-    fragment: ID3D11PixelShader,
-    gradient_vertex: ID3D11VertexShader,
-    gradient_fragment: ID3D11PixelShader,
+    solid: Option<ShaderPair>,
+    gradient: Option<ShaderPair>,
     blend_state: ID3D11BlendState,
     depth_stencil_state: ID3D11DepthStencilState,
 }
 
 impl OpaqueQuadPipeline {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let vertex = create_vertex_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
-        )?;
-        let fragment = create_fragment_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
-        )?;
-        let gradient_vertex = create_vertex_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Vertex)?,
-        )?;
-        let gradient_fragment = create_fragment_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Fragment)?,
-        )?;
-        Ok(OpaqueQuadPipeline {
-            vertex,
-            fragment,
-            gradient_vertex,
-            gradient_fragment,
-            blend_state: create_opaque_blend_state(device)?,
-            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
-        })
+    fn new(blend_state: ID3D11BlendState, depth_stencil_state: ID3D11DepthStencilState) -> Self {
+        OpaqueQuadPipeline {
+            solid: None,
+            gradient: None,
+            blend_state,
+            depth_stencil_state,
+        }
     }
 
     /// Draws every quad, last first. The vertex shader keeps only opaque
     /// interiors, leaving borders and rounded corners to the quad pass.
     fn draw(
-        &self,
+        &mut self,
+        device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quads: &[Quad],
+        quad_count: usize,
         draw_solid: bool,
+        draw_gradients: bool,
     ) -> Result<()> {
-        let draw_gradients = quads
-            .iter()
-            .any(|quad| quad.background.as_solid().is_none());
-        if quads.is_empty() || !(draw_solid || draw_gradients) {
+        if quad_count == 0 || !(draw_solid || draw_gradients) {
             return Ok(());
         }
-        let quad_count = quads.len() as u32;
+        let quad_count = quad_count as u32;
         quad_pipeline.ensure_range(0, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
         update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&quad_pipeline.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-            &self.depth_stencil_state,
-        );
+        let mut state_bound = false;
         if draw_solid {
+            let shaders = get_or_init_shaders(&mut self.solid, device, ShaderModule::OpaqueQuad)?;
+            set_pipeline_state(
+                device_context,
+                slice::from_ref(&quad_pipeline.instances.view),
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                &shaders.vertex,
+                &shaders.fragment,
+                &self.blend_state,
+                &self.depth_stencil_state,
+            );
+            state_bound = true;
             unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
         }
         if draw_gradients {
+            let shaders =
+                get_or_init_shaders(&mut self.gradient, device, ShaderModule::OpaqueGradient)?;
+            if !state_bound {
+                set_pipeline_state(
+                    device_context,
+                    slice::from_ref(&quad_pipeline.instances.view),
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                    &shaders.vertex,
+                    &shaders.fragment,
+                    &self.blend_state,
+                    &self.depth_stencil_state,
+                );
+            }
             unsafe {
-                device_context.VSSetShader(&self.gradient_vertex, None);
-                device_context.PSSetShader(&self.gradient_fragment, None);
+                if state_bound {
+                    device_context.VSSetShader(&shaders.vertex, None);
+                    device_context.PSSetShader(&shaders.fragment, None);
+                }
                 device_context.DrawInstanced(4, quad_count, 0, 0);
             }
         }
@@ -2666,11 +2882,30 @@ mod tests {
         spike_scene.finish();
 
         renderer.render(&spike_scene, TEST_CLEAR_COLOR)?;
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
-        assert_eq!(renderer.pipelines.shadow_pipeline.instances.capacity, 64);
-        assert!(renderer.pipelines.path_tile_pipeline.instances.capacity > 64);
-        assert!(renderer.pipelines.path_curves.capacity > 256);
-        assert!(renderer.pipelines.path_paints.capacity > 64);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            4_096
+        );
+        assert_eq!(
+            renderer
+                .pipelines
+                .shadow_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            64
+        );
+        let path_pipeline = renderer.pipelines.path_pipeline.as_ref().unwrap();
+        assert!(path_pipeline.tiles.instances.capacity > 64);
+        assert!(path_pipeline.curves.capacity > 256);
+        assert!(path_pipeline.paints.capacity > 64);
 
         let mut small_scene = Scene::default();
         small_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
@@ -2685,7 +2920,16 @@ mod tests {
         for _ in 0..29 {
             renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
         }
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            4_096
+        );
 
         let mut medium_scene = Scene::default();
         for i in 0..1_500u32 {
@@ -2695,21 +2939,58 @@ mod tests {
         }
         medium_scene.finish();
         renderer.render(&medium_scene, TEST_CLEAR_COLOR)?;
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            4_096
+        );
 
         for _ in 0..(INSTANCE_BUFFER_SHRINK_FRAMES - 1) {
             renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
         }
         // Quads had their streak reset by `medium_scene`, while unused shadow and
         // path buffers crossed the low-usage window and already shrank back.
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
-        assert_eq!(renderer.pipelines.shadow_pipeline.instances.capacity, 4);
-        assert_eq!(renderer.pipelines.path_tile_pipeline.instances.capacity, 64);
-        assert_eq!(renderer.pipelines.path_curves.capacity, 256);
-        assert_eq!(renderer.pipelines.path_paints.capacity, 64);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            4_096
+        );
+        assert_eq!(
+            renderer
+                .pipelines
+                .shadow_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            4
+        );
+        let path_pipeline = renderer.pipelines.path_pipeline.as_ref().unwrap();
+        assert_eq!(path_pipeline.tiles.instances.capacity, 64);
+        assert_eq!(path_pipeline.curves.capacity, 256);
+        assert_eq!(path_pipeline.paints.capacity, 64);
 
         renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 64);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            64
+        );
         let shrunk_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
         assert!(shrunk_image == expected_image);
 
@@ -2733,7 +3014,16 @@ mod tests {
         }
         spike_scene.finish();
         renderer.render(&spike_scene, TEST_CLEAR_COLOR)?;
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            4_096
+        );
 
         let mut small_scene = Scene::default();
         small_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
@@ -2756,12 +3046,30 @@ mod tests {
             renderer.render(scene, TEST_CLEAR_COLOR)?;
         }
         // Peak low usage was 200 quads, so target is next_power_of_two(200 * 2) = 512.
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 512);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            512
+        );
 
         for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
             renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
         }
-        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 64);
+        assert_eq!(
+            renderer
+                .pipelines
+                .quad_pipeline
+                .as_ref()
+                .unwrap()
+                .instances
+                .capacity,
+            64
+        );
         Ok(())
     }
 
@@ -2782,7 +3090,16 @@ mod tests {
         }
         spike_scene.finish();
         renderer.render(&spike_scene, TEST_CLEAR_COLOR)?;
-        assert!(renderer.pipelines.path_curves.capacity > 256);
+        assert!(
+            renderer
+                .pipelines
+                .path_pipeline
+                .as_ref()
+                .unwrap()
+                .curves
+                .capacity
+                > 256
+        );
 
         // SAFETY: the call has no preconditions.
         let marker: IUnknown = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?.cast()?;
@@ -2796,7 +3113,10 @@ mod tests {
         unsafe {
             renderer
                 .pipelines
-                .path_curves
+                .path_pipeline
+                .as_ref()
+                .unwrap()
+                .curves
                 .view
                 .as_ref()
                 .expect("path_curves should have an SRV")
@@ -2808,7 +3128,16 @@ mod tests {
         for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
             renderer.render(&empty_scene, TEST_CLEAR_COLOR)?;
         }
-        assert_eq!(renderer.pipelines.path_curves.capacity, 256);
+        assert_eq!(
+            renderer
+                .pipelines
+                .path_pipeline
+                .as_ref()
+                .unwrap()
+                .curves
+                .capacity,
+            256
+        );
 
         // Verify slots 2..=3 were unbound on the immediate context so the old SRV is released.
         let context = &renderer
@@ -2828,6 +3157,378 @@ mod tests {
 
         renderer.flush();
         assert_eq!(reference_count(), unmarked);
+        Ok(())
+    }
+
+    fn insert_test_tile(
+        renderer: &D3D11Renderer,
+        key: gpui::AtlasKey,
+        width: i32,
+        height: i32,
+        bytes: Vec<u8>,
+    ) -> Result<gpui::AtlasTile> {
+        let size = Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        };
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || Ok(Some((size, bytes.as_slice().into()))))?
+            .context("atlas tile allocation failed")
+    }
+
+    #[test]
+    fn pipelines_initialize_lazily_and_defer_unused_primitives() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        assert!(renderer.pipelines.shadow_pipeline.is_none());
+        assert!(renderer.pipelines.quad_pipeline.is_none());
+        assert!(renderer.pipelines.opaque_quad_pipeline.is_none());
+        assert!(renderer.pipelines.path_pipeline.is_none());
+        assert!(renderer.pipelines.underline_pipeline.is_none());
+        assert!(renderer.pipelines.mono_sprites.is_none());
+        assert!(renderer.pipelines.subpixel_sprites.is_none());
+        assert!(renderer.pipelines.poly_sprites.is_none());
+        assert!(renderer.pipelines.states.alpha_blend.is_none());
+        assert!(renderer.pipelines.states.subpixel_blend.is_none());
+        assert!(renderer.pipelines.states.opaque_blend.is_none());
+        assert!(renderer.pipelines.states.depth_read.is_none());
+        assert!(renderer.pipelines.states.depth_write.is_none());
+
+        let empty_scene = Scene::default();
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer.render(&empty_scene, TEST_CLEAR_COLOR)?;
+        }
+        assert!(renderer.pipelines.shadow_pipeline.is_none());
+        assert!(renderer.pipelines.quad_pipeline.is_none());
+        assert!(renderer.pipelines.opaque_quad_pipeline.is_none());
+        assert!(renderer.pipelines.path_pipeline.is_none());
+        assert!(renderer.pipelines.underline_pipeline.is_none());
+        assert!(renderer.pipelines.mono_sprites.is_none());
+        assert!(renderer.pipelines.subpixel_sprites.is_none());
+        assert!(renderer.pipelines.poly_sprites.is_none());
+        assert!(renderer.pipelines.states.alpha_blend.is_none());
+        assert!(renderer.pipelines.states.subpixel_blend.is_none());
+        assert!(renderer.pipelines.states.opaque_blend.is_none());
+        assert!(renderer.pipelines.states.depth_read.is_none());
+        assert!(renderer.pipelines.states.depth_write.is_none());
+
+        let mut quad_scene = Scene::default();
+        quad_scene.insert_primitive(solid_quad(4.0, 4.0, 24.0, 24.0, gpui::red()));
+        quad_scene.finish();
+        renderer.render(&quad_scene, TEST_CLEAR_COLOR)?;
+        let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(image.pixels().iter().any(|pixel| pixel[2] == 255));
+        assert!(renderer.pipelines.quad_pipeline.is_some());
+        assert!(renderer.pipelines.states.alpha_blend.is_some());
+        assert!(renderer.pipelines.states.depth_read.is_some());
+        assert!(renderer.pipelines.shadow_pipeline.is_none());
+        assert!(renderer.pipelines.path_pipeline.is_none());
+        assert!(renderer.pipelines.underline_pipeline.is_none());
+        assert!(renderer.pipelines.mono_sprites.is_none());
+        assert!(renderer.pipelines.subpixel_sprites.is_none());
+        assert!(renderer.pipelines.poly_sprites.is_none());
+        assert!(renderer.pipelines.opaque_quad_pipeline.is_none());
+        assert!(renderer.pipelines.states.subpixel_blend.is_none());
+        assert!(renderer.pipelines.states.opaque_blend.is_none());
+        assert!(renderer.pipelines.states.depth_write.is_none());
+
+        let scale = quad_depth_scale(quad_scene.quads.len());
+        renderer.pre_draw(&TEST_CLEAR_COLOR, scale, None)?;
+        renderer.upload_scene_buffers(&quad_scene)?;
+        renderer.draw_opaque_quads(&quad_scene.quads, true)?;
+        let opaque = renderer
+            .pipelines
+            .opaque_quad_pipeline
+            .as_ref()
+            .expect("opaque quad pipeline should be initialized");
+        assert!(opaque.solid.is_some());
+        assert!(opaque.gradient.is_none());
+        assert!(renderer.pipelines.states.opaque_blend.is_some());
+        assert!(renderer.pipelines.states.depth_write.is_some());
+
+        let mut gradient_quad = solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red());
+        gradient_quad.background = gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(gpui::red(), 0.0),
+            gpui::linear_color_stop(gpui::blue(), 1.0),
+        );
+        let mut gradient_scene = Scene::default();
+        gradient_scene.insert_primitive(gradient_quad);
+        gradient_scene.finish();
+        renderer.render(&gradient_scene, TEST_CLEAR_COLOR)?;
+        let gradient_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(gradient_image.pixels().iter().any(|pixel| pixel[0] > 0));
+        let opaque = renderer
+            .pipelines
+            .opaque_quad_pipeline
+            .as_ref()
+            .expect("opaque quad pipeline should stay initialized");
+        assert!(opaque.solid.is_some());
+        assert!(opaque.gradient.is_some());
+        assert!(renderer.pipelines.shadow_pipeline.is_none());
+        assert!(renderer.pipelines.path_pipeline.is_none());
+        assert!(renderer.pipelines.underline_pipeline.is_none());
+        assert!(renderer.pipelines.mono_sprites.is_none());
+        assert!(renderer.pipelines.subpixel_sprites.is_none());
+        assert!(renderer.pipelines.poly_sprites.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_gradient_only_initializes_gradient_shaders() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let mut gradient_quad = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        gradient_quad.background = gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(gpui::red(), 0.0),
+            gpui::linear_color_stop(gpui::blue(), 1.0),
+        );
+        let mut scene = Scene::default();
+        scene.insert_primitive(gradient_quad);
+        scene.finish();
+
+        let scale = quad_depth_scale(scene.quads.len());
+        renderer.pre_draw(&TEST_CLEAR_COLOR, scale, None)?;
+        renderer.upload_scene_buffers(&scene)?;
+        renderer.draw_opaque_quads(&scene.quads, false)?;
+        let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(image.pixels().iter().any(|pixel| pixel[0] > 200));
+        assert!(image.pixels().iter().any(|pixel| pixel[2] > 200));
+        let opaque = renderer
+            .pipelines
+            .opaque_quad_pipeline
+            .as_ref()
+            .expect("opaque quad pipeline should be initialized");
+        assert!(opaque.solid.is_none());
+        assert!(opaque.gradient.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn each_primitive_initializes_its_pipeline_and_shares_states() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+
+        let mut shadow_scene = Scene::default();
+        shadow_scene.insert_primitive(test_shadow(12.0, 12.0));
+        shadow_scene.finish();
+        renderer.render(&shadow_scene, [1.0, 1.0, 1.0, 1.0])?;
+        let shadow_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(shadow_image.pixels().iter().any(|pixel| pixel[0] < 255));
+        assert!(renderer.pipelines.shadow_pipeline.is_some());
+        assert!(renderer.pipelines.quad_pipeline.is_none());
+        assert!(renderer.pipelines.path_pipeline.is_none());
+        assert!(renderer.pipelines.underline_pipeline.is_none());
+        assert!(renderer.pipelines.mono_sprites.is_none());
+        assert!(renderer.pipelines.subpixel_sprites.is_none());
+        assert!(renderer.pipelines.poly_sprites.is_none());
+
+        let underline_bounds = scaled_bounds(4.0, 20.0, 40.0, 4.0);
+        let mut underline_scene = Scene::default();
+        underline_scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: 2.0.into(),
+            bounds: underline_bounds,
+            content_mask: ContentMask {
+                bounds: underline_bounds,
+            },
+            color: gpui::green(),
+            thickness: 2.0.into(),
+            wavy: false.into(),
+        });
+        underline_scene.finish();
+        renderer.render(&underline_scene, TEST_CLEAR_COLOR)?;
+        let underline_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(underline_image.pixels().iter().any(|pixel| pixel[1] > 0));
+        assert!(renderer.pipelines.underline_pipeline.is_some());
+
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(64.0), gpui::px(64.0)),
+            },
+        };
+        let mut path_scene = Scene::default();
+        path_scene.insert_primitive(triangle_path(8.0, path_mask)?);
+        path_scene.finish();
+        renderer.render(&path_scene, TEST_CLEAR_COLOR)?;
+        let path_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(path_image.pixels().iter().any(|pixel| pixel[0] > 0));
+        assert!(renderer.pipelines.path_pipeline.is_some());
+
+        let mono_tile = insert_test_tile(
+            &renderer,
+            gpui::AtlasKey::Glyph(gpui::RenderGlyphParams {
+                font_id: gpui::FontId(0),
+                glyph_id: gpui::GlyphId(1),
+                font_size: gpui::px(16.0),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            }),
+            8,
+            8,
+            vec![255u8; 8 * 8],
+        )?;
+        let mono_bounds = scaled_bounds(4.0, 4.0, 8.0, 8.0);
+        let mut mono_scene = Scene::default();
+        mono_scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: mono_tile,
+            bounds: mono_bounds,
+            content_mask: ContentMask {
+                bounds: mono_bounds,
+            },
+            color: gpui::red(),
+            transformation: Default::default(),
+        });
+        mono_scene.finish();
+        renderer.render(&mono_scene, TEST_CLEAR_COLOR)?;
+        let mono_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(mono_image.pixels().iter().any(|pixel| pixel[2] > 0));
+        assert!(renderer.pipelines.mono_sprites.is_some());
+
+        let subpixel_tile = insert_test_tile(
+            &renderer,
+            gpui::AtlasKey::Glyph(gpui::RenderGlyphParams {
+                font_id: gpui::FontId(0),
+                glyph_id: gpui::GlyphId(2),
+                font_size: gpui::px(16.0),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            }),
+            8,
+            8,
+            vec![255u8; 8 * 8 * 4],
+        )?;
+        let subpixel_bounds = scaled_bounds(16.0, 4.0, 8.0, 8.0);
+        let mut subpixel_scene = Scene::default();
+        subpixel_scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: subpixel_tile,
+            bounds: subpixel_bounds,
+            content_mask: ContentMask {
+                bounds: subpixel_bounds,
+            },
+            color: gpui::green(),
+            transformation: Default::default(),
+        });
+        subpixel_scene.finish();
+        renderer.render(&subpixel_scene, TEST_CLEAR_COLOR)?;
+        let subpixel_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(subpixel_image.pixels().iter().any(|pixel| pixel[1] > 0));
+        assert!(renderer.pipelines.subpixel_sprites.is_some());
+
+        let poly_tile = insert_test_tile(
+            &renderer,
+            gpui::AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(7),
+                frame_index: 0,
+            }),
+            8,
+            8,
+            [255u8, 0, 0, 255].repeat(8 * 8),
+        )?;
+        let poly_bounds = scaled_bounds(28.0, 4.0, 8.0, 8.0);
+        let mut poly_scene = Scene::default();
+        poly_scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile: poly_tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: poly_bounds,
+            content_mask: ContentMask {
+                bounds: poly_bounds,
+            },
+            corner_radii: Corners::default(),
+        });
+        poly_scene.finish();
+        renderer.render(&poly_scene, TEST_CLEAR_COLOR)?;
+        let poly_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(poly_image.pixels().iter().any(|pixel| pixel[0] > 0));
+        assert!(renderer.pipelines.poly_sprites.is_some());
+
+        let mut quad_scene = Scene::default();
+        quad_scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 16.0, gpui::blue()));
+        quad_scene.finish();
+        let scale = quad_depth_scale(quad_scene.quads.len());
+        renderer.pre_draw(&TEST_CLEAR_COLOR, scale, None)?;
+        renderer.upload_scene_buffers(&quad_scene)?;
+        renderer.draw_opaque_quads(&quad_scene.quads, true)?;
+
+        let alpha = renderer
+            .pipelines
+            .states
+            .alpha_blend
+            .as_ref()
+            .expect("alpha blend state missing")
+            .as_raw();
+        let subpixel = renderer
+            .pipelines
+            .states
+            .subpixel_blend
+            .as_ref()
+            .expect("subpixel blend state missing")
+            .as_raw();
+        let opaque = renderer
+            .pipelines
+            .states
+            .opaque_blend
+            .as_ref()
+            .expect("opaque blend state missing")
+            .as_raw();
+        let depth_read = renderer
+            .pipelines
+            .states
+            .depth_read
+            .as_ref()
+            .expect("depth read state missing")
+            .as_raw();
+        let depth_write = renderer
+            .pipelines
+            .states
+            .depth_write
+            .as_ref()
+            .expect("depth write state missing")
+            .as_raw();
+
+        assert_ne!(alpha, subpixel);
+        assert_ne!(alpha, opaque);
+        assert_ne!(subpixel, opaque);
+        assert_ne!(depth_read, depth_write);
+
+        let shadow = renderer.pipelines.shadow_pipeline.as_ref().unwrap();
+        let quad = renderer.pipelines.quad_pipeline.as_ref().unwrap();
+        let path = renderer.pipelines.path_pipeline.as_ref().unwrap();
+        let underline = renderer.pipelines.underline_pipeline.as_ref().unwrap();
+        let mono = renderer.pipelines.mono_sprites.as_ref().unwrap();
+        let subpixel_pipe = renderer.pipelines.subpixel_sprites.as_ref().unwrap();
+        let poly = renderer.pipelines.poly_sprites.as_ref().unwrap();
+        let opaque_pipe = renderer.pipelines.opaque_quad_pipeline.as_ref().unwrap();
+
+        for (blend, depth) in [
+            (&shadow.blend_state, &shadow.depth_stencil_state),
+            (&quad.blend_state, &quad.depth_stencil_state),
+            (&path.tiles.blend_state, &path.tiles.depth_stencil_state),
+            (&underline.blend_state, &underline.depth_stencil_state),
+            (&mono.blend_state, &mono.depth_stencil_state),
+            (&poly.blend_state, &poly.depth_stencil_state),
+        ] {
+            assert_eq!(blend.as_raw(), alpha);
+            assert_eq!(depth.as_raw(), depth_read);
+        }
+        assert_eq!(subpixel_pipe.blend_state.as_raw(), subpixel);
+        assert_eq!(subpixel_pipe.depth_stencil_state.as_raw(), depth_read);
+        assert_eq!(opaque_pipe.blend_state.as_raw(), opaque);
+        assert_eq!(opaque_pipe.depth_stencil_state.as_raw(), depth_write);
         Ok(())
     }
 }
