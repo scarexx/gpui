@@ -381,6 +381,7 @@ impl Binner {
 
     fn find_spans<const PRESORT: bool>(&mut self, grid: &Grid) {
         self.spans.clear();
+        let columns = grid.columns;
         for (index, curve) in self.input.iter().enumerate() {
             let (curve, key) = if PRESORT {
                 let key = self.keys[index];
@@ -388,30 +389,33 @@ impl Binner {
             } else {
                 (curve, curve.key(index))
             };
-            for row in grid.row_of(curve.p0.y - MARGIN)..=grid.row_of(curve.p1.y + MARGIN) {
-                let row_top = grid.y(row);
-                let (low, high) = curve.x_range(row_top - MARGIN, grid.y(row + 1) + MARGIN);
+            let first_row = grid.row_of(curve.p0.y - MARGIN);
+            let last_row = grid.row_of(curve.p1.y + MARGIN);
+            let inv_by = if curve.a.y == 0.0 && curve.b.y != 0.0 {
+                1.0 / curve.b.y
+            } else {
+                0.0
+            };
+            let mut row_top = grid.y(first_row);
+            for row in first_row..=last_row {
+                let row_bottom = grid.y(row + 1);
+                let (low, high) =
+                    curve.x_range_linear(row_top - MARGIN, row_bottom + MARGIN, inv_by);
                 let first = grid.column_of(low - MARGIN);
                 let last = grid.column_of(high + MARGIN);
-                let cell = row * grid.columns + first;
+                let cell = row * columns + first;
                 let count = last + 1 - first;
                 self.spans.push(Span { cell, count, key });
-                for listings in self
-                    .cell_ends
-                    .get_mut(cell..cell + count)
-                    .unwrap_or_default()
-                {
+                for listings in &mut self.cell_ends[cell..cell + count] {
                     *listings += 1;
                 }
 
                 // If this curve contributes to cell backdrops, record its contribution
                 // in the first cell to the right of its span.
-                if curve.crosses(row_top)
-                    && last + 1 < grid.columns
-                    && let Some(step) = self.steps.get_mut(cell + count)
-                {
-                    *step += curve.step();
+                if curve.crosses(row_top) && last + 1 < columns {
+                    self.steps[cell + count] += curve.step();
                 }
+                row_top = row_bottom;
             }
         }
     }
@@ -425,14 +429,8 @@ impl Binner {
         }
         self.keys.resize(total, 0);
         for span in &self.spans {
-            for cursor in self
-                .cell_ends
-                .get_mut(span.cell..span.cell + span.count)
-                .unwrap_or_default()
-            {
-                if let Some(key) = self.keys.get_mut(*cursor) {
-                    *key = span.key;
-                }
+            for cursor in &mut self.cell_ends[span.cell..span.cell + span.count] {
+                self.keys[*cursor] = span.key;
                 *cursor += 1;
             }
         }
@@ -467,32 +465,62 @@ impl Binner {
         let mut peak_row_runs = 0;
         above.clear();
         let mut cell_start = 0;
+        let columns = grid.columns;
+        let mut row_top = grid.y(0);
         for row in 0..grid.rows {
+            let row_bottom = grid.y(row + 1);
             runs.clear();
             let mut backdrop = 0;
-            for column in 0..grid.columns {
-                let index = row * grid.columns + column;
-                backdrop += steps.get(index).copied().unwrap_or(0);
-                let cell_end = cell_ends.get(index).copied().unwrap_or(cell_start);
+            let row_base = row * columns;
+            let row_steps = &steps[row_base..row_base + columns];
+            let row_ends = &cell_ends[row_base..row_base + columns];
+            for column in 0..columns {
+                backdrop += row_steps[column];
+                let cell_end = row_ends[column];
                 let list = (cell_start, cell_end);
                 cell_start = cell_end;
 
-                let cell = grid.cell(column, row);
-                let quad = if list.0 == list.1 {
-                    fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
-                } else {
-                    if !PRESORT {
-                        keys.get_mut(list.0..list.1)
-                            .unwrap_or_default()
-                            .sort_unstable();
+                if list.0 == list.1 {
+                    if !fills(backdrop, even_odd) {
+                        continue;
                     }
-                    let mut measure = Measure::new(cell, backdrop);
-                    for curve in listed(keys, input, list) {
-                        measure.add(curve);
+                    if let Some(last) = runs.last_mut()
+                        && last.end == column
+                        && last.backdrop == backdrop
+                        && last.list.0 == last.list.1
+                    {
+                        last.end = column + 1;
+                        last.bottom_right.x = last.bottom_right.x.fast_max(grid.x(column + 1));
+                        continue;
                     }
-                    measure.quad(even_odd)
+                    runs.push(Run {
+                        start: column,
+                        end: column + 1,
+                        backdrop,
+                        list,
+                        top_left: point(grid.x(column), row_top),
+                        bottom_right: point(grid.x(column + 1), row_bottom),
+                        curves_min: point(empty, empty),
+                        curves_max: point(-empty, -empty),
+                        tile: 0,
+                    });
+                    continue;
+                }
+
+                if !PRESORT {
+                    keys[list.0..list.1].sort_unstable();
+                }
+                let cell = Cell {
+                    left: grid.x(column),
+                    top: row_top,
+                    right: grid.x(column + 1),
+                    bottom: row_bottom,
                 };
-                let Some((top_left, bottom_right)) = quad else {
+                let mut measure = Measure::new(cell, backdrop);
+                for &key in &keys[list.0..list.1] {
+                    measure.add(&input[key as u32 as usize]);
+                }
+                let Some((top_left, bottom_right)) = measure.quad(even_odd) else {
                     continue;
                 };
                 let run = Run {
@@ -502,6 +530,8 @@ impl Binner {
                     list,
                     top_left,
                     bottom_right,
+                    curves_min: measure.min,
+                    curves_max: measure.max,
                     tile: 0,
                 };
                 match runs.last_mut() {
@@ -532,33 +562,37 @@ impl Binner {
                     }
                     None => {
                         let curve_start = curves.len();
-                        // Tiles are trimmed to their curves' extents, so the path is known to be
-                        // filled for pixels outside this box.
-                        let mut curves_top_left = point(empty, empty);
-                        let mut curves_bottom_right = point(-empty, -empty);
-                        for curve in listed(keys, input, run.list) {
+                        let (curves_top_left, curves_bottom_right) = if run.list.0 == run.list.1 {
+                            (point(empty, empty), point(-empty, -empty))
+                        } else {
                             // The rasterizer snaps tile edges to its subpixel grid, so it can
                             // shade a pixel just outside a tile. Where the tile is trimmed, that
                             // pixel would also be outside the box, and be wrongly filled. Dilate
                             // the box by more than the largest snapping error to prevent this.
                             const BOX_MARGIN: f32 = MARGIN + 1.0 / 16.0;
-
-                            curves_top_left.x =
-                                curves_top_left.x.fast_min(curve.min_x() - BOX_MARGIN);
-                            curves_top_left.y = curves_top_left.y.fast_min(curve.p0.y - BOX_MARGIN);
-                            curves_bottom_right.x =
-                                curves_bottom_right.x.fast_max(curve.max_x() + BOX_MARGIN);
-                            curves_bottom_right.y =
-                                curves_bottom_right.y.fast_max(curve.p1.y + BOX_MARGIN);
-                            curves.push(*curve);
-                        }
+                            curves.extend(
+                                keys[run.list.0..run.list.1]
+                                    .iter()
+                                    .map(|&key| input[key as u32 as usize]),
+                            );
+                            (
+                                point(
+                                    empty.fast_min(run.curves_min.x - BOX_MARGIN),
+                                    empty.fast_min(run.curves_min.y - BOX_MARGIN),
+                                ),
+                                point(
+                                    (-empty).fast_max(run.curves_max.x + BOX_MARGIN),
+                                    (-empty).fast_max(run.curves_max.y + BOX_MARGIN),
+                                ),
+                            )
+                        };
                         tiles.push(PathTile {
                             paint: 0,
                             curve_start: curve_start as u32,
                             curve_count: (curves.len() - curve_start) as u32,
                             top_left: run.top_left,
                             bottom_right: run.bottom_right,
-                            reference: grid.cell(run.start, row).top_left(),
+                            reference: point(grid.x(run.start), row_top),
                             backdrop: run.backdrop,
                             curves_top_left,
                             curves_bottom_right,
@@ -569,6 +603,7 @@ impl Binner {
             }
             peak_row_runs = peak_row_runs.max(runs.len());
             std::mem::swap(above, runs);
+            row_top = row_bottom;
         }
         if grid.rows % 2 == 1 {
             std::mem::swap(&mut retention.above, &mut retention.runs);
@@ -629,14 +664,19 @@ struct Run {
     list: (usize, usize),
     top_left: Point<f32>,
     bottom_right: Point<f32>,
+    curves_min: Point<f32>,
+    curves_max: Point<f32>,
     tile: usize,
 }
 
 impl Run {
     /// Whether the two have the same backdrop and list the same curves.
+    #[inline]
     fn shades_like(&self, other: &Run, keys: &[u64]) -> bool {
         self.backdrop == other.backdrop
-            && keys.get(self.list.0..self.list.1) == keys.get(other.list.0..other.list.1)
+            && self.list.1 - self.list.0 == other.list.1 - other.list.0
+            && (self.list.0 == self.list.1
+                || keys[self.list.0..self.list.1] == keys[other.list.0..other.list.1])
     }
 }
 
@@ -648,22 +688,11 @@ fn extend_quad(top_left: &mut Point<f32>, bottom_right: &mut Point<f32>, run: &R
     bottom_right.y = bottom_right.y.fast_max(run.bottom_right.y);
 }
 
-/// The curves in a range of `keys`.
-fn listed<'a>(
-    keys: &'a [u64],
-    input: &'a [PathCurve],
-    list: (usize, usize),
-) -> impl Iterator<Item = &'a PathCurve> {
-    keys.get(list.0..list.1)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(move |&key| input.get(key as u32 as usize))
-}
-
 struct Grid {
     left: f32,
     top: f32,
     cell_size: f32,
+    inv_cell_size: f64,
     columns: usize,
     rows: usize,
 }
@@ -699,41 +728,37 @@ impl Grid {
             left,
             top,
             cell_size,
+            inv_cell_size: 1.0 / f64::from(cell_size),
             columns: (size.x / cell_size) as usize + 1,
             rows: (size.y / cell_size) as usize + 1,
         })
     }
 
+    #[inline(always)]
     fn column_of(&self, x: f32) -> usize {
-        let column = (f64::from(x) - f64::from(self.left)) / f64::from(self.cell_size);
+        let column = (f64::from(x) - f64::from(self.left)) * self.inv_cell_size;
         (column as usize).min(self.columns - 1)
     }
 
+    #[inline(always)]
     fn row_of(&self, y: f32) -> usize {
-        let row = (f64::from(y) - f64::from(self.top)) / f64::from(self.cell_size);
+        let row = (f64::from(y) - f64::from(self.top)) * self.inv_cell_size;
         (row as usize).min(self.rows - 1)
     }
 
     // The offset can overflow f32 even when adding the origin brings
     // the edge back in range. The power-of-two step scales the index exactly.
     // The last cell can extend past f32::MAX even when the path fits.
+    #[inline(always)]
     fn x(&self, column: usize) -> f32 {
         let offset = column as f64 * f64::from(self.cell_size);
         ((f64::from(self.left) + offset) as f32).fast_min(f32::MAX)
     }
 
+    #[inline(always)]
     fn y(&self, row: usize) -> f32 {
         let offset = row as f64 * f64::from(self.cell_size);
         ((f64::from(self.top) + offset) as f32).fast_min(f32::MAX)
-    }
-
-    fn cell(&self, column: usize, row: usize) -> Cell {
-        Cell {
-            left: self.x(column),
-            top: self.y(row),
-            right: self.x(column + 1),
-            bottom: self.y(row + 1),
-        }
     }
 }
 
@@ -743,16 +768,6 @@ struct Cell {
     top: f32,
     right: f32,
     bottom: f32,
-}
-
-impl Cell {
-    fn top_left(self) -> Point<f32> {
-        point(self.left, self.top)
-    }
-
-    fn bottom_right(self) -> Point<f32> {
-        point(self.right, self.bottom)
-    }
 }
 
 /// Accumulates the bounds and windings of a cell's curves, to trim its quad.
@@ -872,19 +887,20 @@ impl PathCurve {
         [(self.p0, self.step()), (self.p1, -self.step())]
     }
 
-    /// The curve's x extent between two heights.
-    fn x_range(&self, top: f32, bottom: f32) -> (f32, f32) {
+    /// The curve's x extent between two heights, reusing a hoisted `1.0 / b.y` for linear pieces.
+    #[inline]
+    fn x_range_linear(&self, top: f32, bottom: f32, inv_by: f32) -> (f32, f32) {
         let top = top.fast_max(self.p0.y);
         let bottom = bottom.fast_min(self.p1.y);
         let x_top = if top <= self.p0.y {
             self.p0.x
         } else {
-            self.x_at_y(top)
+            self.x_at_y_linear(top, inv_by)
         };
         let x_bottom = if bottom >= self.p1.y {
             self.p1.x
         } else {
-            self.x_at_y(bottom)
+            self.x_at_y_linear(bottom, inv_by)
         };
         // Clamped so rounding can't carry the range past the curve's extent.
         (
@@ -893,12 +909,13 @@ impl PathCurve {
         )
     }
 
-    fn x_at_y(&self, y: f32) -> f32 {
+    #[inline]
+    fn x_at_y_linear(&self, y: f32, inv_by: f32) -> f32 {
         if self.a.y == 0.0 {
-            if self.b.y == 0.0 {
+            if inv_by == 0.0 {
                 return self.p0.x;
             }
-            let t = ((y - self.p0.y) / self.b.y).fast_clamp(0.0, 1.0);
+            let t = ((y - self.p0.y) * inv_by).fast_clamp(0.0, 1.0);
             return (self.a.x * t + self.b.x) * t + self.p0.x;
         }
         let t = monotone_quadratic_root(self.a.y, self.b.y, self.p0.y - y, 1.0);
