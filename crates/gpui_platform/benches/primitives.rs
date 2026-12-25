@@ -497,6 +497,38 @@ fn scene_finish(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
             );
         });
     }
+    // The overlay follows text on its card. The next disjoint card starts at a lower order.
+    for count in [128, 512, 2048] {
+        let cards = backdrop_cards(count, 0);
+        let prepare = || {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            for card in &cards {
+                scene.push_composite_group();
+                scene.insert_primitive(card.base);
+                scene.insert_primitive(gpui::Underline {
+                    order: 0,
+                    bounds: card.base.bounds,
+                    content_mask: card.base.content_mask,
+                    color: hsla(0.6, 0.8, 0.5, 1.),
+                    thickness: gpui::ScaledPixels(1.),
+                    wave_thickness: gpui::ScaledPixels(0.),
+                    wavy: Default::default(),
+                });
+                scene.insert_primitive(card.cover);
+                scene.pop_composite_group();
+            }
+            scene
+        };
+        group.bench_function(format!("grouped-cards-{count}"), |bencher| {
+            assert!(!prepare().quads.is_sorted_by_key(|quad| quad.order));
+            bencher.iter_batched_ref(
+                prepare,
+                |scene| scene.finish(),
+                criterion::BatchSize::LargeInput,
+            );
+        });
+    }
     group.finish();
 }
 

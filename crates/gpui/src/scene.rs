@@ -1306,15 +1306,9 @@ impl Scene {
         let groups = &mut self.composite.quad_groups;
         if groups.is_empty() {
             sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
-        } else if !self.quads.is_sorted_by_key(|q| q.order) {
-            // Draw orders can be shared. Move group identities with the same stable permutation.
-            let mut indices: Vec<_> = (0..self.quads.len() as u32).collect();
-            sort_in_place(&mut indices, scratch, |&i| {
-                (self.quads[i as usize].order, 0)
-            });
-            groups.resize(self.quads.len(), None);
-            apply_permutation(groups, &mut indices.clone());
-            apply_permutation(&mut self.quads, &mut indices);
+        } else {
+            // Equal draw orders can belong to distinct groups. Move both in the same cycle.
+            sort_with_payload(&mut self.quads, groups, scratch, |quad| (quad.order, 0));
         }
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, scratch, |underline| {
@@ -1673,6 +1667,16 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
+    // A unit payload needs no storage or moves.
+    sort_with_payload(primitives, &mut Vec::<()>::new(), scratch, key);
+}
+
+fn sort_with_payload<T: Copy, P: Copy + Default>(
+    primitives: &mut [T],
+    payload: &mut Vec<P>,
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (u32, u32),
+) {
     // Often all keys are the same, which is cheaper to find out than their order.
     let Some(first) = primitives.first().map(&key) else {
         return;
@@ -1689,6 +1693,8 @@ fn sort_in_place<T: Copy>(
     }
 
     let len = primitives.len();
+    // Trailing ungrouped quads have no entry until a permutation needs one.
+    payload.resize(len, P::default());
     let (mut min_major, mut min_minor) = key(&primitives[0]);
     let (mut max_major, mut max_minor) = (min_major, min_minor);
     for primitive in &primitives[1..] {
@@ -1759,7 +1765,7 @@ fn sort_in_place<T: Copy>(
             }
         }
 
-        apply_permutation(primitives, perm);
+        apply_permutation(primitives, payload, perm, |index| index);
         return;
     }
 
@@ -1772,44 +1778,30 @@ fn sort_in_place<T: Copy>(
     scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
     keys.sort_unstable();
 
-    // `keys[target].1` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
-    for start in 0..len {
-        if keys[start].1 as usize == start {
-            continue;
-        }
-        let displaced = primitives[start];
-        let mut target = start;
-        loop {
-            let source = keys[target].1 as usize;
-            keys[target].1 = target as u32;
-            if source == start {
-                primitives[target] = displaced;
-                break;
-            }
-            primitives[target] = primitives[source];
-            target = source;
-        }
-    }
+    apply_permutation(primitives, payload, keys, |entry| &mut entry.1);
 }
 
-fn apply_permutation<T: Copy>(primitives: &mut [T], perm: &mut [u32]) {
-    // `perm[target]` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
+fn apply_permutation<T: Copy, P: Copy, K>(
+    primitives: &mut [T],
+    payload: &mut [P],
+    perm: &mut [K],
+    index: impl Fn(&mut K) -> &mut u32,
+) {
+    // Each entry points to its source. Mark visited slots by pointing them at themselves.
     for start in 0..primitives.len() {
-        if perm[start] as usize == start {
+        if *index(&mut perm[start]) as usize == start {
             continue;
         }
-        let displaced = primitives[start];
+        let displaced = (primitives[start], payload[start]);
         let mut target = start;
         loop {
-            let source = perm[target] as usize;
-            perm[target] = target as u32;
+            let source = std::mem::replace(index(&mut perm[target]), target as u32) as usize;
             if source == start {
-                primitives[target] = displaced;
+                (primitives[target], payload[target]) = displaced;
                 break;
             }
             primitives[target] = primitives[source];
+            payload[target] = payload[source];
             target = source;
         }
     }
@@ -4768,6 +4760,17 @@ mod tests {
                 .collect();
             let mut expected = actual.clone();
             expected.sort_by_key(|item| (item.major, item.minor));
+            let mut grouped = actual.clone();
+            let mut groups: Vec<_> = (0..grouped.len() - 1).map(Some).collect();
+            sort_with_payload(&mut grouped, &mut groups, &mut scratch, |item| {
+                (item.major, item.minor)
+            });
+            assert_eq!(grouped, expected);
+            for (index, item) in grouped.iter().enumerate() {
+                let expected_group = (item.seq + 1 < grouped.len()).then_some(item.seq);
+                assert_eq!(groups.get(index).copied().flatten(), expected_group);
+            }
+
             sort_in_place(&mut actual, &mut scratch, |item| (item.major, item.minor));
             assert_eq!(actual, expected);
         }
