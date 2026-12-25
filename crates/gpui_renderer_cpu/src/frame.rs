@@ -27,7 +27,7 @@ use crate::{
     path::Paths,
     quad,
     renderer::{covered, first_center},
-    shadow::Shadows,
+    shadow::{BlurredCorners, Shadows},
     shape::Shapes,
     underline,
 };
@@ -162,8 +162,9 @@ impl Workers {
             .get_or_insert_with(|| Arc::new((Mutex::new(Shared::default()), Condvar::new())));
         for id in self.handles.len()..needed {
             let shared = Arc::clone(shared);
+            let corners = self.own.shadows.corners();
             let builder = thread::Builder::new().name("CpuRenderer".into());
-            let Ok(handle) = builder.spawn(move || worker_loop(id, shared)) else {
+            let Ok(handle) = builder.spawn(move || worker_loop(id, shared, corners)) else {
                 break;
             };
             self.handles.push(handle);
@@ -256,8 +257,11 @@ fn wait_for_helpers(shared: &(Mutex<Shared>, Condvar)) -> Option<Box<dyn Any + S
     state.panicked.take()
 }
 
-fn worker_loop(id: usize, shared: Arc<(Mutex<Shared>, Condvar)>) {
-    let mut painter = Painter::default();
+fn worker_loop(id: usize, shared: Arc<(Mutex<Shared>, Condvar)>, corners: BlurredCorners) {
+    let mut painter = Painter {
+        shadows: Shadows::with_corners(corners),
+        ..Painter::default()
+    };
     let mut seen = 0u64;
     let (lock, condvar) = &*shared;
     loop {

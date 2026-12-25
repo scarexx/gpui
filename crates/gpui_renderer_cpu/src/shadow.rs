@@ -1,4 +1,7 @@
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use crate::DamageRegion;
 use crate::corner::CornerCurve;
@@ -7,7 +10,7 @@ use gpui::Shadow;
 use crate::{
     Canvas,
     blend::{self, Color, Layers, Wash, upper_half},
-    cache::{Cache, Key},
+    cache::Key,
     corner::{Cover, StraightEdges},
     paint::BackgroundPaint,
     renderer::covered,
@@ -24,7 +27,87 @@ pub(crate) struct Shadows {
     sides: [Layers; 2],
 }
 
-type BlurredCorners = Cache<Arc<BlurredCorner>, 7, 64>;
+const CORNER_CACHE_SLOTS: usize = 256;
+const CORNER_CACHE_WAYS: usize = 4;
+
+struct CornerCache {
+    slots: Box<[Option<(Key<7>, Arc<BlurredCorner>)>]>,
+}
+
+impl Default for CornerCache {
+    fn default() -> Self {
+        Self {
+            slots: std::iter::repeat_with(|| None)
+                .take(CORNER_CACHE_SLOTS)
+                .collect(),
+        }
+    }
+}
+
+impl CornerCache {
+    fn set_base(key: Key<7>) -> usize {
+        let hash = key.iter().fold(0, |hash: u32, bits| {
+            (hash.rotate_left(5) ^ bits).wrapping_mul(0x9e37_79b9)
+        });
+        let sets = CORNER_CACHE_SLOTS / CORNER_CACHE_WAYS;
+        ((hash >> 16) as usize % sets) * CORNER_CACHE_WAYS
+    }
+
+    fn peek(&mut self, key: Key<7>) -> Option<Arc<BlurredCorner>> {
+        let base = Self::set_base(key);
+        let set = &mut self.slots[base..base + CORNER_CACHE_WAYS];
+        let pos = set
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))?;
+        let entry = set[pos].take();
+        set[..=pos].rotate_right(1);
+        set[0] = entry;
+        set[0].as_ref().map(|(_, value)| Arc::clone(value))
+    }
+
+    fn insert(&mut self, key: Key<7>, value: Arc<BlurredCorner>) -> Arc<BlurredCorner> {
+        let base = Self::set_base(key);
+        let set = &mut self.slots[base..base + CORNER_CACHE_WAYS];
+        if let Some(pos) = set
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
+        {
+            let entry = set[pos].take();
+            set[..=pos].rotate_right(1);
+            set[0] = entry;
+            return set[0]
+                .as_ref()
+                .map(|(_, existing)| Arc::clone(existing))
+                .unwrap();
+        }
+        set.rotate_right(1);
+        set[0] = Some((key, Arc::clone(&value)));
+        value
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct BlurredCorners {
+    shared: Arc<Mutex<CornerCache>>,
+}
+
+impl BlurredCorners {
+    fn get(&self, key: Key<7>, compute: impl FnOnce() -> BlurredCorner) -> Arc<BlurredCorner> {
+        if let Some(corner) = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(key)
+        {
+            return corner;
+        }
+        let built = Arc::new(compute());
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, built)
+    }
+}
 
 /// What an inset shadow leaves out.
 enum Hole {
@@ -33,6 +116,17 @@ enum Hole {
 }
 
 impl Shadows {
+    pub(crate) fn with_corners(corners: BlurredCorners) -> Self {
+        Self {
+            corners,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn corners(&self) -> BlurredCorners {
+        self.corners.clone()
+    }
+
     /// Draws the part of `shadow` in `region`. Only a blurred one that is not inset leaves out
     /// `hidden` pixels.
     pub(crate) fn draw(
@@ -246,7 +340,7 @@ impl BlurredBox {
             CornerCurve::Circular => (1.0, 1.0),
             CornerCurve::Continuous => (0.955, 1.3),
         };
-        let mut place = |radius: f32, is_right: bool, is_bottom: bool| {
+        let place = |radius: f32, is_right: bool, is_bottom: bool| {
             let widen = |radius: f32, blur: f32| {
                 let blur = blur * scale;
                 (radius * radius + blur * blur).sqrt().min(0.5 * min_edge)
@@ -278,9 +372,9 @@ impl BlurredBox {
                 min_edge: min_edge.min(6.0 * scale),
                 offset: [offset_x, offset_y],
             };
-            let corner = corners.get(shape.key(), || Arc::new(BlurredCorner::new(shape)));
+            let corner = corners.get(shape.key(), || BlurredCorner::new(shape));
             PlacedCorner {
-                corner: corner.clone(),
+                corner,
                 bend: [column, row],
             }
         };
@@ -311,32 +405,40 @@ impl BlurredBox {
         hidden: DamageRegion,
     ) {
         let [b, g, r, alpha] = color;
+        let len = strengths.len();
         let middle = self.middle[0].clamp(area.left, area.right);
         let is_middle_visible = area.left < middle && middle < area.right;
-        let mut last = None;
+        let straight = self.straight_rows(&area);
+        let mut last_gap: Option<(bool, Range<i32>)> = None;
+        let mut last_straight: Option<(bool, usize, usize, usize, usize, Wash)> = None;
+        let mut last_wash: Option<(u16, Wash)> = None;
+        let make_wash = |strength: u16| {
+            let scaled = f32::from(strength) / f32::from(u16::MAX) * alpha;
+            Wash::new([b, g, r, scaled])
+        };
         for y in area.top..area.bottom {
-            // The hidden columns, between those on the left and on the right.
             let gap = if (hidden.top..hidden.bottom).contains(&y) {
-                hidden.left..hidden.right
+                let start = hidden.left.clamp(area.left, area.right);
+                let end = hidden.right.clamp(start, area.right);
+                start..end
             } else {
                 middle..middle
             };
-            // The pixels in the middle are not the same in all rows.
             let has_middle = is_middle_visible && gap.is_empty();
             if !has_middle && self.is_straight(y, &area, &gap) {
                 #[cfg(test)]
                 HIDDEN_PIXELS.set(HIDDEN_PIXELS.get() + gap.len());
                 let columns = [area.left..gap.start, gap.end..area.right];
-                // All straight rows in the same half look the same.
                 let row = Some((y >= self.middle[1], gap));
-                if row != last {
+                if row != last_gap {
                     self.write_row(y, &area, strengths);
                     for (side, columns) in sides.iter_mut().zip(&columns) {
                         let [start, end] =
                             [columns.start, columns.end].map(|x| (x - area.left) as usize);
                         side.replace(color, &strengths[start..end]);
                     }
-                    last = row;
+                    last_straight = None;
+                    last_gap = row;
                 }
                 for (side, columns) in sides.iter().zip(columns) {
                     let pixels = canvas.pixels_from(columns.start, y);
@@ -344,24 +446,136 @@ impl BlurredBox {
                 }
                 continue;
             }
-            let alike = self.write_row(y, &area, strengths);
-            let pixels = &mut canvas.pixels_from(area.left, y)[..strengths.len()];
-            if let Some(&strength) = strengths[alike.clone()].first() {
-                let alpha = f32::from(strength) / f32::from(u16::MAX) * alpha;
-                let wash = Wash::new([b, g, r, alpha]);
+            let straight_half = if straight[0].contains(&y) {
+                Some(false)
+            } else if straight[1].contains(&y) {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(is_bottom) = straight_half {
+                let needs_build = !matches!(last_straight, Some((half, ..)) if half == is_bottom);
+                if needs_build {
+                    let alike = self.write_row(y, &area, strengths);
+                    let left_end = alike.start;
+                    let right_start = alike.end;
+                    let left_nz = strengths[..left_end]
+                        .iter()
+                        .position(|&s| s != 0)
+                        .unwrap_or(left_end);
+                    let right_nz = strengths[right_start..]
+                        .iter()
+                        .rposition(|&s| s != 0)
+                        .map_or(right_start, |i| right_start + i + 1);
+                    sides[0].replace(color, &strengths[left_nz..left_end]);
+                    sides[1].replace(color, &strengths[right_start..right_nz]);
+                    let wash = strengths[alike]
+                        .first()
+                        .copied()
+                        .map_or(Wash::Nothing, make_wash);
+                    last_gap = None;
+                    last_straight =
+                        Some((is_bottom, left_nz, left_end, right_start, right_nz, wash));
+                }
+                let &(_, left_nz, left_end, right_start, right_nz, ref wash) =
+                    last_straight.as_ref().unwrap();
+                let pixels = &mut canvas.pixels_from(area.left, y)[..len];
                 if gap.is_empty() {
-                    wash.blend(&mut pixels[alike.clone()]);
+                    if left_nz < left_end {
+                        sides[0].blend(&mut pixels[left_nz..left_end], 0);
+                    }
+                    if left_end < right_start {
+                        wash.blend(&mut pixels[left_end..right_start]);
+                    }
+                    if right_start < right_nz {
+                        sides[1].blend(&mut pixels[right_start..right_nz], 0);
+                    }
                 } else {
-                    let [start, end] = [gap.start, gap.end]
-                        .map(|x| ((x - area.left) as usize).clamp(alike.start, alike.end));
+                    let gap_start = (gap.start - area.left).clamp(0, len as i32) as usize;
+                    let gap_end = (gap.end - area.left).clamp(0, len as i32) as usize;
                     #[cfg(test)]
-                    HIDDEN_PIXELS.set(HIDDEN_PIXELS.get() + end - start);
-                    wash.blend(&mut pixels[alike.start..start]);
-                    wash.blend(&mut pixels[end..alike.end]);
+                    HIDDEN_PIXELS.set(HIDDEN_PIXELS.get() + gap_end.saturating_sub(gap_start));
+                    let l1 = left_end.min(gap_start);
+                    if left_nz < l1 {
+                        sides[0].blend(&mut pixels[left_nz..l1], 0);
+                    }
+                    let l0 = left_nz.max(gap_end);
+                    if l0 < left_end {
+                        sides[0].blend(&mut pixels[l0..left_end], l0 - left_nz);
+                    }
+                    let m1 = right_start.min(gap_start);
+                    if left_end < m1 {
+                        wash.blend(&mut pixels[left_end..m1]);
+                    }
+                    let m0 = left_end.max(gap_end);
+                    if m0 < right_start {
+                        wash.blend(&mut pixels[m0..right_start]);
+                    }
+                    let r1 = right_nz.min(gap_start);
+                    if right_start < r1 {
+                        sides[1].blend(&mut pixels[right_start..r1], 0);
+                    }
+                    let r0 = right_start.max(gap_end);
+                    if r0 < right_nz {
+                        sides[1].blend(&mut pixels[r0..right_nz], r0 - right_start);
+                    }
+                }
+                continue;
+            }
+            let alike = self.write_row(y, &area, strengths);
+            let pixels = &mut canvas.pixels_from(area.left, y)[..len];
+            if let Some(&strength) = strengths[alike.clone()].first() {
+                if strength != 0 {
+                    let wash = match &last_wash {
+                        Some((prev, wash)) if *prev == strength => wash,
+                        _ => &last_wash.insert((strength, make_wash(strength))).1,
+                    };
+                    if gap.is_empty() {
+                        wash.blend(&mut pixels[alike.clone()]);
+                    } else {
+                        let [start, end] = [gap.start, gap.end].map(|x| {
+                            (x - area.left).clamp(alike.start as i32, alike.end as i32) as usize
+                        });
+                        #[cfg(test)]
+                        HIDDEN_PIXELS.set(HIDDEN_PIXELS.get() + end - start);
+                        wash.blend(&mut pixels[alike.start..start]);
+                        wash.blend(&mut pixels[end..alike.end]);
+                    }
+                } else if !gap.is_empty() {
+                    #[cfg(test)]
+                    {
+                        let [start, end] = [gap.start, gap.end].map(|x| {
+                            (x - area.left).clamp(alike.start as i32, alike.end as i32) as usize
+                        });
+                        HIDDEN_PIXELS.set(HIDDEN_PIXELS.get() + end - start);
+                    }
                 }
             }
-            for side in [0..alike.start, alike.end..strengths.len()] {
-                blend_strengths(&mut pixels[side.clone()], color, &mut strengths[side]);
+            if alike.start > 0 {
+                let left_nz = strengths[..alike.start]
+                    .iter()
+                    .position(|&s| s != 0)
+                    .unwrap_or(alike.start);
+                if left_nz < alike.start {
+                    blend_strengths(
+                        &mut pixels[left_nz..alike.start],
+                        color,
+                        &mut strengths[left_nz..alike.start],
+                    );
+                }
+            }
+            if alike.end < len {
+                let right_nz = strengths[alike.end..]
+                    .iter()
+                    .rposition(|&s| s != 0)
+                    .map_or(alike.end, |i| alike.end + i + 1);
+                if alike.end < right_nz {
+                    blend_strengths(
+                        &mut pixels[alike.end..right_nz],
+                        color,
+                        &mut strengths[alike.end..right_nz],
+                    );
+                }
             }
         }
     }
@@ -437,8 +651,7 @@ impl BlurredBox {
         let first = (middle - area.left) as usize;
         let (left_half, right_half) = strengths.split_at_mut(first);
         let column = left.bend[0] - (middle - 1);
-        let alike_on_left = left.corner.write_row(left_row, column, left_half);
-        left_half.reverse();
+        let alike_on_left = left.corner.write_row_rev(left_row, column, left_half);
         let column = middle - right.bend[0];
         let alike_on_right = right.corner.write_row(right_row, column, right_half);
         match (left_half.last(), right_half.first()) {
@@ -632,6 +845,38 @@ impl BlurredCorner {
         }
         alike
     }
+
+    fn write_row_rev(&self, row: i32, column: i32, strengths: &mut [u16]) -> usize {
+        if row >= self.outer {
+            strengths.fill(0);
+            return strengths.len();
+        }
+        let len = strengths.len();
+        let distance = self.shape.offset[1] + row as f32;
+        let start = self.start(row);
+        let alike = ((start - column).max(0) as usize).min(len);
+        let (rest, same) = strengths.split_at_mut(len - alike);
+        same.fill(self.shape.strength(distance));
+        let first = column.max(start);
+        let changing = ((self.outer - first).max(0) as usize).min(rest.len());
+        let (outside, inside) = rest.split_at_mut(rest.len() - changing);
+        outside.fill(0);
+        if self.straight.is_empty() {
+            self.shape.compute_row(row, first, inside);
+            inside.reverse();
+        } else if !inside.is_empty() {
+            let kept = if row >= 0 {
+                &self.bent[(row * self.outer + first) as usize..]
+            } else {
+                &self.straight[(first + self.inner) as usize..]
+            };
+            let count = inside.len();
+            for (dst, &src) in inside.iter_mut().zip(kept[..count].iter().rev()) {
+                *dst = src;
+            }
+        }
+        alike
+    }
 }
 
 impl BlurredCornerShape {
@@ -684,14 +929,52 @@ impl BlurredCornerShape {
         }
     }
 
-    /// The strength at a distance from the lines where the corner begins to bend.
     fn strength(&self, distance: f32) -> u16 {
-        // No pixel is further inside than the middle of the box.
         let distance = (distance - self.radius).max(-0.5 * self.min_edge);
         let strength = self.peak
             * (erf(self.inverse_scale * (self.min_edge + distance))
                 - erf(self.inverse_scale * distance));
         (strength.clamp(0.0, 1.0) * f32::from(u16::MAX) + 0.5) as u16
+    }
+}
+
+#[inline(always)]
+fn erf_slice(values: &mut [f32]) {
+    for value in values {
+        let x = value.clamp(-10.0, 10.0) * std::f32::consts::FRAC_2_SQRT_PI;
+        let square = x * x;
+        let y = x + (0.24295 + (0.03395 + 0.0104 * square) * square) * (x * square);
+        *value = y / (1.0 + y * y).sqrt();
+    }
+}
+
+fn fill_bent_span(
+    dst: &mut [u16],
+    across: &[f32],
+    down: f32,
+    shape: BlurredCornerShape,
+    distance: &impl Fn(f32) -> f32,
+    args_a: &mut [f32],
+    args_b: &mut [f32],
+) {
+    let count = dst.len();
+    let floor = -0.5 * shape.min_edge;
+    let radius = shape.radius;
+    let min_edge = shape.min_edge;
+    let inv_scale = shape.inverse_scale;
+    let peak = shape.peak;
+    let a = &mut args_a[..count];
+    let b = &mut args_b[..count];
+    for ((out_a, out_b), &src) in a.iter_mut().zip(b.iter_mut()).zip(&across[..count]) {
+        let d = (distance(src + down) - radius).max(floor);
+        *out_a = inv_scale * (min_edge + d);
+        *out_b = inv_scale * d;
+    }
+    erf_slice(a);
+    erf_slice(b);
+    for ((out, &va), &vb) in dst.iter_mut().zip(&*a).zip(&*b) {
+        let s = peak * (va - vb);
+        *out = (s.clamp(0.0, 1.0) * f32::from(u16::MAX) + 0.5) as u16;
     }
 }
 
@@ -711,46 +994,70 @@ fn fill_bent_grid(
             .collect()
     };
     let across = coords(offset_x);
+    let mut args_a = vec![0.0f32; width];
+    let mut args_b = vec![0.0f32; width];
+    let mut col_start = width;
     let mut col_end = width;
     if offset_x == offset_y {
+        let mut scratch = vec![0u16; width];
         for (row, &down) in across.iter().enumerate() {
             if row >= col_end {
                 break;
             }
-            for (offset, &across_value) in across[row..col_end].iter().enumerate() {
-                let col = row + offset;
-                let sum = across_value + down;
-                let value = if sum <= inner_bound {
-                    plateau
-                } else if sum >= outer_bound {
-                    col_end = col;
-                    break;
-                } else {
-                    shape.strength(distance(sum))
-                };
-                bent[row * width + col] = value;
-                bent[col * width + row] = value;
+            col_start = col_start.max(row);
+            while col_start > row && across[col_start - 1] + down > inner_bound {
+                col_start -= 1;
+            }
+            while col_end > col_start && across[col_end - 1] + down >= outer_bound {
+                col_end -= 1;
+            }
+            let row_slice = &mut bent[row * width..row * width + col_end];
+            row_slice[row..col_start].fill(plateau);
+            let count = col_end - col_start;
+            if count > 0 {
+                let values = &mut scratch[..count];
+                fill_bent_span(
+                    values,
+                    &across[col_start..col_end],
+                    down,
+                    shape,
+                    &distance,
+                    &mut args_a,
+                    &mut args_b,
+                );
+                row_slice[col_start..col_end].copy_from_slice(values);
+                for (offset, &value) in values.iter().enumerate() {
+                    bent[(col_start + offset) * width + row] = value;
+                }
+            }
+            for col in row..col_start {
+                bent[col * width + row] = plateau;
             }
         }
         return;
     }
     let down_coords = coords(offset_y);
     for (row, &down) in down_coords.iter().enumerate() {
+        while col_start > 0 && across[col_start - 1] + down > inner_bound {
+            col_start -= 1;
+        }
+        while col_end > col_start && across[col_end - 1] + down >= outer_bound {
+            col_end -= 1;
+        }
         if col_end == 0 {
             break;
         }
-        for (col, &across_value) in across[..col_end].iter().enumerate() {
-            let sum = across_value + down;
-            let value = if sum <= inner_bound {
-                plateau
-            } else if sum >= outer_bound {
-                col_end = col;
-                break;
-            } else {
-                shape.strength(distance(sum))
-            };
-            bent[row * width + col] = value;
-        }
+        let row_slice = &mut bent[row * width..row * width + col_end];
+        row_slice[..col_start].fill(plateau);
+        fill_bent_span(
+            &mut row_slice[col_start..],
+            &across[col_start..col_end],
+            down,
+            shape,
+            &distance,
+            &mut args_a,
+            &mut args_b,
+        );
     }
 }
 
@@ -1153,5 +1460,315 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn write_row_rev_matches_reversed_write_row() {
+        for exponent in [2.0f32, 2.7] {
+            for (radius, min_edge, inverse_scale) in [(12.0, 60.0, 0.12), (40.0, 90.0, 0.08)] {
+                let shape = BlurredCornerShape {
+                    radius,
+                    exponent,
+                    peak: 0.5,
+                    inverse_scale,
+                    min_edge,
+                    offset: [0.3, 0.7],
+                };
+                let kept = BlurredCorner::new(shape);
+                let unkept = BlurredCorner {
+                    straight: Vec::new(),
+                    bent: Vec::new(),
+                    ..kept
+                };
+                for corner in [&kept, &unkept] {
+                    for row in [
+                        -30,
+                        -10,
+                        -1,
+                        0,
+                        5,
+                        corner.outer - 1,
+                        corner.outer,
+                        corner.outer + 3,
+                    ] {
+                        for column in [-40, -5, 0, 3, corner.outer - 1, corner.outer + 2] {
+                            for len in [0, 1, 4, 17, 64] {
+                                let mut fwd = vec![0xBEEFu16; len];
+                                let mut rev = vec![0xBEEFu16; len];
+                                let alike_fwd = corner.write_row(row, column, &mut fwd);
+                                fwd.reverse();
+                                let alike_rev = corner.write_row_rev(row, column, &mut rev);
+                                assert_eq!(
+                                    (alike_rev, rev),
+                                    (alike_fwd, fwd),
+                                    "exp={exponent} row={row} col={column} len={len}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outer_blurred_fill_matches_single_row_drawing() {
+        let mut corners = BlurredCorners::default();
+        let uniform = gpui::Corners::all(gpui::ScaledPixels(12.0));
+        let mixed = gpui::Corners {
+            top_left: gpui::ScaledPixels(3.5),
+            top_right: gpui::ScaledPixels(11.0),
+            bottom_left: gpui::ScaledPixels(0.0),
+            bottom_right: gpui::ScaledPixels(18.25),
+        };
+        let make_outer = |[x, y, width, height]: [f32; 4],
+                          shape_corner_radii: gpui::Corners<gpui::ScaledPixels>,
+                          blur: f32,
+                          curve: CornerCurve,
+                          alpha: f32| {
+            let mut shadow = blurred_shadow([x, y, width, height], shape_corner_radii, blur, curve);
+            shadow.inset = false.into();
+            shadow.color = gpui::Hsla {
+                h: 0.6,
+                s: 0.5,
+                l: 0.2,
+                a: alpha,
+            };
+            let reach = blur * 2.5;
+            shadow.bounds = gpui::Bounds {
+                origin: gpui::point((x - reach).into(), (y - reach).into()),
+                size: gpui::size((width + reach * 2.0).into(), (height + reach * 2.0).into()),
+            };
+            shadow.content_mask = gpui::ContentMask {
+                bounds: shadow.bounds,
+            };
+            shadow
+        };
+        let gaps = [
+            DamageRegion::default(),
+            DamageRegion {
+                left: 35,
+                top: 25,
+                right: 75,
+                bottom: 85,
+            },
+            DamageRegion {
+                left: -20,
+                top: 10,
+                right: 55,
+                bottom: 100,
+            },
+            DamageRegion {
+                left: 48,
+                top: 30,
+                right: 160,
+                bottom: 70,
+            },
+            DamageRegion {
+                left: -10,
+                top: -10,
+                right: 130,
+                bottom: 130,
+            },
+        ];
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for radii in [uniform, mixed] {
+                for blur in [0.5, 4.0, 12.0, 400.0] {
+                    for rect in [[20.0, 16.0, 61.0, 79.0], [20.37, 16.63, 60.5, 78.25]] {
+                        let shadow = make_outer(rect, radii, blur, curve, 0.45);
+                        let blurred = BlurredBox::new(&shadow, &mut corners);
+                        let color = blend::color(shadow.color);
+                        for columns in [0..110, 12..97, 20..52, 50..108, 49..50] {
+                            let area = DamageRegion {
+                                left: columns.start,
+                                right: columns.end,
+                                top: 0,
+                                bottom: 110,
+                            };
+                            for hidden in gaps {
+                                let draw = |separate: bool| {
+                                    let mut pixels: Vec<u32> = (0u32..110 * 110)
+                                        .map(|i| i.wrapping_mul(2654435761) | 0xff00_0000)
+                                        .collect();
+                                    let mut canvas = Canvas::new(&mut pixels, 110, 110);
+                                    let mut strengths = vec![0u16; columns.len()];
+                                    let mut sides = Default::default();
+                                    if separate {
+                                        for y in area.top..area.bottom {
+                                            let row_area = DamageRegion {
+                                                top: y,
+                                                bottom: y + 1,
+                                                ..area
+                                            };
+                                            blurred.fill(
+                                                color,
+                                                &mut strengths,
+                                                &mut sides,
+                                                &mut canvas,
+                                                row_area,
+                                                hidden,
+                                            );
+                                        }
+                                    } else {
+                                        blurred.fill(
+                                            color,
+                                            &mut strengths,
+                                            &mut sides,
+                                            &mut canvas,
+                                            area,
+                                            hidden,
+                                        );
+                                    }
+                                    pixels
+                                };
+                                assert!(
+                                    draw(false) == draw(true),
+                                    "mismatch curve={curve:?} blur={blur} rect={rect:?} cols={columns:?} hidden={hidden:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outer_shadow_zero_and_full_alpha_match_single_row() {
+        let mut shapes = Shapes::default();
+        let mut shadows = Shadows::default();
+        let rect = gpui::Bounds {
+            origin: gpui::point(18.25.into(), 14.75.into()),
+            size: gpui::size(64.0.into(), 72.0.into()),
+        };
+        let mask = gpui::ContentMask {
+            bounds: gpui::Bounds {
+                origin: gpui::point(0.0.into(), 0.0.into()),
+                size: gpui::size(110.0.into(), 110.0.into()),
+            },
+        };
+        let hidden = DamageRegion {
+            left: 30,
+            top: 28,
+            right: 70,
+            bottom: 72,
+        };
+        for alpha in [0.0, 0.3, 1.0] {
+            let shadow = Shadow {
+                order: 0,
+                blur_radius: 10.0.into(),
+                bounds: mask.bounds,
+                corner_radii: gpui::Corners::default(),
+                content_mask: mask,
+                color: gpui::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: alpha,
+                },
+                shape_bounds: rect,
+                shape_corner_radii: gpui::Corners::all(8.0.into()),
+                inset: false.into(),
+                #[cfg(gpui_corner_curve)]
+                corner_curve: CornerCurve::Circular,
+                pad: 0,
+            };
+            let initial: Vec<u32> = (0u32..110 * 110)
+                .map(|i| i.wrapping_mul(1103515245) | 0xff00_0000)
+                .collect();
+            let mut full = initial.clone();
+            shadows.draw(
+                &shadow,
+                hidden,
+                &mut shapes,
+                &mut Canvas::new(&mut full, 110, 110),
+                DamageRegion {
+                    left: 0,
+                    top: 0,
+                    right: 110,
+                    bottom: 110,
+                },
+            );
+            if alpha == 0.0 {
+                assert_eq!(full, initial);
+                continue;
+            }
+            let mut row_by_row = initial;
+            for y in 0..110 {
+                shadows.draw(
+                    &shadow,
+                    hidden,
+                    &mut shapes,
+                    &mut Canvas::new(&mut row_by_row, 110, 110),
+                    DamageRegion {
+                        left: 0,
+                        top: y,
+                        right: 110,
+                        bottom: y + 1,
+                    },
+                );
+            }
+            assert!(full == row_by_row, "alpha={alpha} differed row-by-row");
+        }
+    }
+
+    #[test]
+    fn shared_corner_cache_reuses_and_evicts_across_threads() {
+        let corners = BlurredCorners::default();
+        let make_shape = |index: usize| BlurredCornerShape {
+            radius: 10.0 + index as f32 * 0.25,
+            exponent: 2.0,
+            peak: 0.5,
+            inverse_scale: 0.2,
+            min_edge: 40.0,
+            offset: [0.25, 0.75],
+        };
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let corners = corners.clone();
+                std::thread::spawn(move || {
+                    for i in 0..80 {
+                        let shape = make_shape(i);
+                        let corner = corners.get(shape.key(), || BlurredCorner::new(shape));
+                        assert!(!corner.bent.is_empty());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut hits = 0;
+        for i in 0..80 {
+            let shape = make_shape(i);
+            let mut missed = false;
+            let cached = corners.get(shape.key(), || {
+                missed = true;
+                BlurredCorner::new(shape)
+            });
+            if !missed {
+                hits += 1;
+            }
+            let fresh = BlurredCorner::new(shape);
+            assert!(cached.bent == fresh.bent);
+        }
+        assert!(hits >= 70, "expected most of 80 corners cached, got {hits}");
+        for i in 80..400 {
+            let shape = make_shape(i);
+            let corner = corners.get(shape.key(), || BlurredCorner::new(shape));
+            assert!(!corner.bent.is_empty());
+        }
+        let occupied = corners
+            .shared
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        assert!(
+            occupied > 200 && occupied <= CORNER_CACHE_SLOTS,
+            "expected bounded filled cache, got {occupied}"
+        );
     }
 }
