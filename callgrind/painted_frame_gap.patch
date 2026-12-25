@@ -1,5 +1,157 @@
+diff --git a/crates/gpui/Cargo.toml b/crates/gpui/Cargo.toml
+index 9ef74bc25..1c46fc2bf 100644
+--- a/crates/gpui/Cargo.toml
++++ b/crates/gpui/Cargo.toml
+@@ -72,6 +72,7 @@ accesskit.workspace = true
+ anyhow.workspace = true
+ backtrace.workspace = true
+ bitflags.workspace = true
++bytemuck = { workspace = true, features = ["derive"] }
+ 
+ bench_metrics = { workspace = true, optional = true }
+ criterion = { workspace = true, optional = true }
+diff --git a/crates/gpui/src/atlas.rs b/crates/gpui/src/atlas.rs
+index db69f99e9..669a9822b 100644
+--- a/crates/gpui/src/atlas.rs
++++ b/crates/gpui/src/atlas.rs
+@@ -1,6 +1,6 @@
+ use crate::{Bounds, DevicePixels, Point, point};
+ 
+-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, bytemuck::NoUninit)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+ pub struct AtlasTile {
+@@ -42,7 +42,7 @@ impl AtlasTile {
+     }
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bytemuck::NoUninit)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+ pub struct AtlasTextureId {
+@@ -53,7 +53,7 @@ pub struct AtlasTextureId {
+     pub kind: AtlasTextureKind,
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bytemuck::NoUninit)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+ pub enum AtlasTextureKind {
+@@ -62,7 +62,7 @@ pub enum AtlasTextureKind {
+     Subpixel = 2,
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, bytemuck::NoUninit)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+ pub struct TileId(pub u32);
+diff --git a/crates/gpui/src/color.rs b/crates/gpui/src/color.rs
+index 32924ec7f..ff69a5df0 100644
+--- a/crates/gpui/src/color.rs
++++ b/crates/gpui/src/color.rs
+@@ -351,7 +351,7 @@ impl TryFrom<&'_ str> for Rgba {
+ }
+ 
+ /// An HSLA color
+-#[derive(Default, Copy, Clone, Debug)]
++#[derive(Default, Copy, Clone, Debug, bytemuck::NoUninit)]
+ #[repr(C)]
+ pub struct Hsla {
+     /// Hue, in a range from 0 to 1
+diff --git a/crates/gpui/src/geometry.rs b/crates/gpui/src/geometry.rs
+index c0edf0d67..cf3402f80 100644
+--- a/crates/gpui/src/geometry.rs
++++ b/crates/gpui/src/geometry.rs
+@@ -80,6 +80,7 @@ pub trait Along {
+     Neg,
+ )]
+ #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
++#[derive(bytemuck::NoUninit)]
+ #[repr(C)]
+ pub struct Point<T: Clone + Debug + Default + PartialEq> {
+     /// The x coordinate of the point.
+@@ -391,6 +392,7 @@ impl<T: Clone + Debug + Default + PartialEq + Display> Display for Point<T> {
+     Add, Clone, Copy, Default, Deserialize, Div, Hash, Neg, PartialEq, Refineable, Serialize, Sub,
+ )]
+ #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
++#[derive(bytemuck::NoUninit)]
+ #[repr(C)]
+ pub struct Size<T: Clone + Debug + Default + PartialEq> {
+     /// The width component of the size.
+@@ -718,6 +720,7 @@ impl Size<Length> {
+ /// ```
+ #[derive(Refineable, Copy, Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
+ #[refineable(Debug)]
++#[derive(bytemuck::NoUninit)]
+ #[repr(C)]
+ pub struct Bounds<T: Clone + Debug + Default + PartialEq> {
+     /// The origin point of this area.
+@@ -3197,6 +3200,7 @@ impl From<usize> for Pixels {
+     Serialize,
+     Deserialize,
+ )]
++#[derive(bytemuck::NoUninit)]
+ #[repr(transparent)]
+ pub struct DevicePixels(pub i32);
+ 
+@@ -3290,6 +3294,7 @@ impl From<usize> for DevicePixels {
+ /// dimensions and positions can be specified in a way that scales appropriately across different
+ /// display resolutions.
+ #[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign)]
++#[derive(bytemuck::NoUninit)]
+ #[repr(transparent)]
+ pub struct ScaledPixels(pub f32);
+ 
+diff --git a/crates/gpui/src/transformation.rs b/crates/gpui/src/transformation.rs
+index 237fedf07..a0e915f64 100644
+--- a/crates/gpui/src/transformation.rs
++++ b/crates/gpui/src/transformation.rs
+@@ -9,7 +9,7 @@ use std::{
+ };
+ 
+ /// A data type representing a 2 dimensional transformation that can be applied to an element.
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, bytemuck::NoUninit)]
+ #[repr(C)]
+ pub struct TransformationMatrix {
+     /// 2x2 matrix containing rotation and scale,
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index 32c10d608..1b71e6804 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -46,7 +46,7 @@ pub type DrawOrder = u32;
+ /// Indicates which region of the window is visible. Content falling outside of this mask will not be
+ /// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
+ /// to leave room to support more complex shapes in the future.
+-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::NoUninit)]
+ #[repr(C)]
+ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
+     /// The bounds
+@@ -2886,7 +2886,7 @@ impl CornerCurve {
+     }
+ }
+ 
+-#[derive(Copy, Clone, Debug, PartialEq, Hash)]
++#[derive(Copy, Clone, Debug, PartialEq, Hash, bytemuck::NoUninit)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+ pub struct MonochromeSprite {
+@@ -2903,7 +2903,7 @@ pub struct MonochromeSprite {
+ ///
+ /// A single `u32` so it fits the sprite's existing padding and leaves the
+ /// instance layout unchanged on every backend; renderers ignore it.
+-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, bytemuck::NoUninit)]
+ #[repr(transparent)]
+ pub struct SpriteAnimationId(u32);
+ 
 diff --git a/crates/gpui/src/scene/painted_frame.rs b/crates/gpui/src/scene/painted_frame.rs
-index 93ba83f17..17dfdfaf7 100644
+index 93ba83f17..d87dc1f42 100644
 --- a/crates/gpui/src/scene/painted_frame.rs
 +++ b/crates/gpui/src/scene/painted_frame.rs
 @@ -11,7 +11,7 @@ pub struct PaintedFrame {
@@ -29,7 +181,7 @@ index 93ba83f17..17dfdfaf7 100644
              && self.subpixel_sprites == scene.subpixel_sprites
              && self.polychrome_sprites == scene.polychrome_sprites
              && self.shadows == scene.shadows
-@@ -84,6 +84,150 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
+@@ -84,6 +84,180 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
          .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
  }
  
@@ -38,6 +190,65 @@ index 93ba83f17..17dfdfaf7 100644
 +    data: Vec<MonochromeSprite>,
 +    gap_start: usize,
 +    gap_len: usize,
++}
++
++#[inline]
++fn common_prefix(a: &[MonochromeSprite], b: &[MonochromeSprite]) -> usize {
++    let sprite_size = size_of::<MonochromeSprite>();
++    let ba: &[u8] = bytemuck::cast_slice(a);
++    let bb: &[u8] = bytemuck::cast_slice(b);
++    let limit = ba.len().min(bb.len());
++    const CHUNK: usize = 4096;
++    let mut offset = 0usize;
++    while offset < limit {
++        let end = (offset + CHUNK).min(limit);
++        if ba[offset..end] != bb[offset..end] {
++            break;
++        }
++        offset = end;
++    }
++    let mut idx = offset / sprite_size;
++    let count = a.len().min(b.len());
++    while idx < count {
++        let start = idx * sprite_size;
++        let end = start + sprite_size;
++        if ba[start..end] != bb[start..end] {
++            break;
++        }
++        idx += 1;
++    }
++    idx
++}
++
++#[inline]
++fn common_suffix(a: &[MonochromeSprite], b: &[MonochromeSprite], limit: usize) -> usize {
++    let sprite_size = size_of::<MonochromeSprite>();
++    let a = &a[a.len() - limit..];
++    let b = &b[b.len() - limit..];
++    let ba: &[u8] = bytemuck::cast_slice(a);
++    let bb: &[u8] = bytemuck::cast_slice(b);
++    let total = ba.len();
++    const CHUNK: usize = 4096;
++    let mut matched = 0usize;
++    while matched < total {
++        let step = CHUNK.min(total - matched);
++        let start = total - matched - step;
++        let end = total - matched;
++        if ba[start..end] != bb[start..end] {
++            break;
++        }
++        matched += step;
++    }
++    let mut count = matched / sprite_size;
++    while count < limit {
++        let end = total - count * sprite_size;
++        let start = end - sprite_size;
++        if ba[start..end] != bb[start..end] {
++            break;
++        }
++        count += 1;
++    }
++    count
 +}
 +
 +impl GapSprites {
@@ -87,53 +298,23 @@ index 93ba83f17..17dfdfaf7 100644
 +        let front = self.front();
 +        let back = self.back();
 +        let common = old_len.min(new_len);
-+        let front_prefix = front
-+            .iter()
-+            .zip(current.iter())
-+            .take_while(|(a, b)| a == b)
-+            .count();
++        let front_prefix = common_prefix(front, current);
 +        let prefix = if front_prefix == front.len() && front_prefix < common {
-+            front_prefix
-+                + back
-+                    .iter()
-+                    .zip(current[front_prefix..].iter())
-+                    .take_while(|(a, b)| a == b)
-+                    .count()
++            front_prefix + common_prefix(back, &current[front_prefix..])
 +        } else {
 +            front_prefix
 +        };
 +        let max_suffix = common - prefix;
 +        let back_limit = back.len().min(max_suffix);
-+        let back_suffix = back
-+            .iter()
-+            .rev()
-+            .zip(current.iter().rev())
-+            .take(back_limit)
-+            .take_while(|(a, b)| a == b)
-+            .count();
++        let back_suffix = common_suffix(back, current, back_limit);
 +        let suffix = if back_suffix == back.len() && back_suffix < max_suffix {
 +            let rem = max_suffix - back_suffix;
-+            back_suffix
-+                + front
-+                    .iter()
-+                    .rev()
-+                    .zip(current[..new_len - back_suffix].iter().rev())
-+                    .take(rem)
-+                    .take_while(|(a, b)| a == b)
-+                    .count()
++            back_suffix + common_suffix(front, &current[..new_len - back_suffix], rem)
 +        } else {
 +            back_suffix
 +        };
 +        let old_mid_len = old_len - prefix - suffix;
 +        let new_mid = &current[prefix..new_len - suffix];
-+        if std::env::var_os("CALLGRIND_TRACE_PF").is_some() {
-+            eprintln!(
-+                "PF_TRACE old={old_len} new={new_len} prefix={prefix} suffix={suffix} old_mid={old_mid_len} new_mid={} gap=({}, {})",
-+                new_mid.len(),
-+                self.gap_start,
-+                self.gap_len,
-+            );
-+        }
 +        if old_mid_len == 0 && new_mid.is_empty() {
 +            return;
 +        }
@@ -147,11 +328,12 @@ index 93ba83f17..17dfdfaf7 100644
 +        let target_gap = prefix + old_mid_len;
 +        if self.gap_start < target_gap {
 +            let shift = target_gap - self.gap_start;
-+            self.data
-+                .copy_within(self.gap_start + self.gap_len..self.gap_start + self.gap_len + shift, self.gap_start);
++            self.data.copy_within(
++                self.gap_start + self.gap_len..self.gap_start + self.gap_len + shift,
++                self.gap_start,
++            );
 +            self.gap_start = target_gap;
 +        } else if self.gap_start > target_gap {
-+            let shift = self.gap_start - target_gap;
 +            self.data
 +                .copy_within(target_gap..self.gap_start, target_gap + self.gap_len);
 +            self.gap_start = target_gap;
