@@ -1,0 +1,1305 @@
+diff --git a/crates/gpui_renderer_cpu/src/blend.rs b/crates/gpui_renderer_cpu/src/blend.rs
+index 21b14b38f..64ee97b98 100644
+--- a/crates/gpui_renderer_cpu/src/blend.rs
++++ b/crates/gpui_renderer_cpu/src/blend.rs
+@@ -18,7 +18,7 @@ pub(crate) type Channels = [u16; 4];
+ pub(crate) const FULL: u16 = 0xff01;
+ 
+ /// Rounds a channel with 8 bits after the point, and adds what two products lose on average.
+-const ROUND: u16 = 0x80 + 1;
++pub(crate) const ROUND: u16 = 0x80 + 1;
+ 
+ /// How many pixels a [`Pattern`] repeats.
+ const PATTERN: usize = 16;
+@@ -227,10 +227,8 @@ fn blend_layers<const N: usize>(
+ }
+ 
+ /// Blends four colors over four pixels, each as strongly as its weight says.
+-///
+-/// This isn't inlined because LLVM only turns it into good SIMD code while it doesn't know where
+-/// the arguments come from.
+-#[inline(never)]
++#[cfg_attr(target_arch = "x86_64", inline(always))]
++#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+ pub(crate) fn blend_weighted(
+     pixels: &mut [u32; 4],
+     colors: &[Channels; 4],
+@@ -341,19 +339,33 @@ pub(crate) fn with_four(pixels: &mut [u32], first: usize, draw: impl FnOnce(&mut
+ /// Blends one color over a row, with a weight for every pixel. `pixels` can go on after them.
+ pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
+     let pixel = opaque_pixel(color);
+-    let colors = [channels(color); 4];
+-    for (index, weights) in weights.chunks(4).enumerate() {
+-        let weights = four_or_fewer(weights);
+-        if weights == [0; 4] {
++    let ch = channels(color);
++    let colors = [ch; 4];
++    let (weight_blocks, weight_tail) = weights.as_chunks::<4>();
++    let (pixel_blocks, pixel_tail) = pixels[..weights.len()].as_chunks_mut::<4>();
++    for (block, weights) in pixel_blocks.iter_mut().zip(weight_blocks) {
++        if *weights == [0; 4] {
++            continue;
++        }
++        if *weights == [FULL; 4] {
++            *block = [pixel; 4];
++        } else {
++            blend_weighted(block, &colors, &each_channel(*weights));
++        }
++    }
++    for (dest, &w) in pixel_tail.iter_mut().zip(weight_tail) {
++        if w == 0 {
+             continue;
+         }
+-        with_four(pixels, index * 4, |pixels| {
+-            if weights == [FULL; 4] {
+-                *pixels = [pixel; 4];
+-            } else {
+-                blend_weighted(pixels, &colors, &each_channel(weights));
++        if w == FULL {
++            *dest = pixel;
++        } else {
++            let mut bytes = dest.to_le_bytes();
++            for (byte, &color) in bytes.iter_mut().zip(&ch) {
++                *byte = mix(color, w, *byte);
+             }
+-        });
++            *dest = u32::from_le_bytes(bytes);
++        }
+     }
+ }
+ 
+@@ -458,4 +470,38 @@ mod tests {
+         );
+         assert_eq!(after[5..], before[5..]);
+     }
++
++    #[test]
++    fn blend_mask_matches_reference_across_lengths_and_mixed_weights() {
++        let before = pixels();
++        let colors_list = [
++            [0.0, 0.0, 0.0, 1.0],
++            [0.13, 0.47, 0.89, 1.0],
++            [0.25, 0.60, 0.95, 0.65],
++            [1.0, 1.0, 1.0, 1.0],
++        ];
++        let pattern = [0u16, 1, 128, 32768, 65000, FULL, 0, FULL, 4096];
++        for color in colors_list {
++            let ch = channels(color);
++            for len in 0..=25 {
++                let weights: Vec<u16> = (0..len)
++                    .map(|i| pattern[(i + len) % pattern.len()])
++                    .collect();
++                let mut got = before;
++                blend_mask(&mut got, color, &weights);
++                let mut expected = before;
++                for (dest, &w) in expected[..len].iter_mut().zip(&weights) {
++                    if w == 0 {
++                        continue;
++                    }
++                    let mut bytes = dest.to_le_bytes();
++                    for (byte, &c) in bytes.iter_mut().zip(&ch) {
++                        *byte = mix(c, w, *byte);
++                    }
++                    *dest = u32::from_le_bytes(bytes);
++                }
++                assert_eq!(got, expected, "color={color:?} len={len}");
++            }
++        }
++    }
+ }
+diff --git a/crates/gpui_renderer_cpu/src/cache.rs b/crates/gpui_renderer_cpu/src/cache.rs
+index 96ee62107..583fb635c 100644
+--- a/crates/gpui_renderer_cpu/src/cache.rs
++++ b/crates/gpui_renderer_cpu/src/cache.rs
+@@ -2,6 +2,8 @@
+ /// slot that its key hashes to, so there are never more than `SLOTS`.
+ pub(crate) struct Cache<T, const KEY: usize, const SLOTS: usize> {
+     slots: Box<[Option<(Key<KEY>, T)>]>,
++    #[cfg(target_arch = "x86_64")]
++    last: usize,
+ }
+ 
+ /// The bits of all numbers that a value depends on.
+@@ -11,12 +13,38 @@ impl<T, const KEY: usize, const SLOTS: usize> Default for Cache<T, KEY, SLOTS> {
+     fn default() -> Self {
+         Self {
+             slots: std::iter::repeat_with(|| None).take(SLOTS).collect(),
++            #[cfg(target_arch = "x86_64")]
++            last: 0,
+         }
+     }
+ }
+ 
+ impl<T, const KEY: usize, const SLOTS: usize> Cache<T, KEY, SLOTS> {
+     pub(crate) fn get(&mut self, key: Key<KEY>, compute: impl FnOnce() -> T) -> &T {
++        let base = self.slot_for(key);
++        let (_, value) = self.slots[base].get_or_insert_with(|| (key, compute()));
++        value
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    pub(crate) fn get_mru(&mut self, key: Key<KEY>, compute: impl FnOnce() -> T) -> &T {
++        let hit = self
++            .slots
++            .get(self.last)
++            .and_then(Option::as_ref)
++            .is_some_and(|(slot_key, _)| *slot_key == key);
++        let base = if hit {
++            self.last
++        } else {
++            let base = self.slot_for(key);
++            self.last = base;
++            base
++        };
++        let (_, value) = self.slots[base].get_or_insert_with(|| (key, compute()));
++        value
++    }
++
++    fn slot_for(&mut self, key: Key<KEY>) -> usize {
+         let hash = key.iter().fold(0, |hash: u32, bits| {
+             (hash.rotate_left(5) ^ bits).wrapping_mul(0x9e37_79b9)
+         });
+@@ -32,7 +60,38 @@ impl<T, const KEY: usize, const SLOTS: usize> Cache<T, KEY, SLOTS> {
+             }
+             self.slots[base].take_if(|(slot_key, _)| *slot_key != key);
+         }
+-        let (_, value) = self.slots[base].get_or_insert_with(|| (key, compute()));
+-        value
++        base
++    }
++}
++
++#[cfg(all(test, target_arch = "x86_64"))]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn mru_hit_and_eviction_return_expected_values() {
++        let mut cache: Cache<u32, 2, 4> = Cache::default();
++        let mut calls = 0u32;
++        let get = |cache: &mut Cache<u32, 2, 4>, calls: &mut u32, k: [u32; 2]| {
++            *cache.get_mru(k, || {
++                *calls += 1;
++                k[0].wrapping_mul(31).wrapping_add(k[1])
++            })
++        };
++        assert_eq!(get(&mut cache, &mut calls, [1, 2]), 33);
++        assert_eq!(calls, 1);
++        assert_eq!(get(&mut cache, &mut calls, [1, 2]), 33);
++        assert_eq!(calls, 1);
++        assert_eq!(get(&mut cache, &mut calls, [3, 4]), 97);
++        assert_eq!(calls, 2);
++        assert_eq!(get(&mut cache, &mut calls, [3, 4]), 97);
++        assert_eq!(calls, 2);
++        assert_eq!(get(&mut cache, &mut calls, [1, 2]), 33);
++        assert_eq!(calls, 2);
++        for i in 10..40u32 {
++            let expected = i.wrapping_mul(31).wrapping_add(i + 1);
++            assert_eq!(get(&mut cache, &mut calls, [i, i + 1]), expected);
++            assert_eq!(get(&mut cache, &mut calls, [i, i + 1]), expected);
++        }
+     }
+ }
+diff --git a/crates/gpui_renderer_cpu/src/glyph.rs b/crates/gpui_renderer_cpu/src/glyph.rs
+index 6a5595f9a..9a77a81b1 100644
+--- a/crates/gpui_renderer_cpu/src/glyph.rs
++++ b/crates/gpui_renderer_cpu/src/glyph.rs
+@@ -4,7 +4,7 @@ use std::ops::Range;
+ 
+ use crate::DamageRegion;
+ use gpui::{
+-    Bounds, ContentMask, GlyphCorrection, Hsla, MonochromeSprite, ScaledPixels, SubpixelSprite,
++    Bounds, GlyphCorrection, Hsla, MonochromeSprite, ScaledPixels, SubpixelSprite,
+     TransformationMatrix,
+ };
+ 
+@@ -26,10 +26,22 @@ pub(crate) struct Glyphs {
+     subpixel_coverage: Vec<u32>,
+ }
+ 
+-/// A text color with the weight that every coverage gives it, for each channel of a pixel.
++#[cfg(target_arch = "x86_64")]
++struct MonoTable {
++    source: [Channels; 256],
++    keep: [u16; 256],
++    opaque_pixel: Option<u32>,
++}
++
++#[cfg(target_arch = "x86_64")]
++enum Ink {
++    Monochrome(Box<MonoTable>),
++    Subpixel { channels: Box<[[[u16; 2]; 256]; 3]> },
++}
++
++#[cfg(not(target_arch = "x86_64"))]
+ struct Ink {
+     channels: [Channels; 4],
+-    /// Three tables for the channels of subpixel glyphs, otherwise one for all of them.
+     weights: Vec<[Channels; 256]>,
+ }
+ 
+@@ -52,27 +64,27 @@ impl Glyphs {
+         canvas: &mut Canvas<'_>,
+         region: DamageRegion,
+     ) {
+-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
++        let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
++        let area = covered(&transformed, &sprite.content_mask, region);
++        if area.is_empty() {
+             return;
+         }
+         let Some(tile) = tiles.monochrome(&sprite.tile) else {
+             return;
+         };
+         let mut buffer = std::mem::take(&mut self.coverage);
+-        if let Some((area, tile)) = place(
++        if let Some(tile) = place(
+             tile,
+             &sprite.bounds,
+-            &sprite.content_mask,
++            &transformed,
+             &sprite.transformation,
+-            region,
++            area,
+             &mut buffer,
+         ) {
+             let ink = ink(&mut self.inks, sprite.color, false, &self.correction);
+             let stride = canvas.stride();
+             let pixels = canvas.pixels_from(area.left, area.top);
+-            with_whole_blocks(pixels, stride, &tile, |pixels| {
+-                ink.blend_monochrome(pixels, stride, tile);
+-            });
++            ink.blend_monochrome(pixels, stride, tile);
+         }
+         self.coverage = buffer;
+     }
+@@ -85,27 +97,27 @@ impl Glyphs {
+         canvas: &mut Canvas<'_>,
+         region: DamageRegion,
+     ) {
+-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
++        let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
++        let area = covered(&transformed, &sprite.content_mask, region);
++        if area.is_empty() {
+             return;
+         }
+         let Some(tile) = tiles.subpixel(&sprite.tile) else {
+             return;
+         };
+         let mut buffer = std::mem::take(&mut self.subpixel_coverage);
+-        if let Some((area, tile)) = place(
++        if let Some(tile) = place(
+             tile,
+             &sprite.bounds,
+-            &sprite.content_mask,
++            &transformed,
+             &sprite.transformation,
+-            region,
++            area,
+             &mut buffer,
+         ) {
+             let ink = ink(&mut self.inks, sprite.color, true, &self.correction);
+             let stride = canvas.stride();
+             let pixels = canvas.pixels_from(area.left, area.top);
+-            with_whole_blocks(pixels, stride, &tile, |pixels| {
+-                ink.blend_subpixel(pixels, stride, tile, is_bgr);
+-            });
++            ink.blend_subpixel(pixels, stride, tile, is_bgr);
+         }
+         self.subpixel_coverage = buffer;
+     }
+@@ -119,13 +131,159 @@ fn ink<'a>(
+ ) -> &'a Ink {
+     let Hsla { h, s, l, a } = color;
+     let [h, s, l, a] = [h, s, l, a].map(f32::to_bits);
++    #[cfg(target_arch = "x86_64")]
++    return inks.get_mru([u32::from(is_subpixel), h, s, l, a], || {
++        Ink::new(blend::color(color), is_subpixel, correction)
++    });
++    #[cfg(not(target_arch = "x86_64"))]
+     inks.get([u32::from(is_subpixel), h, s, l, a], || {
+         Ink::new(blend::color(color), is_subpixel, correction)
+     })
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++impl Ink {
++    fn new(color: Color, is_subpixel: bool, correction: &GlyphCorrection) -> Self {
++        let [b, g, r, alpha] = color;
++        let base_channels = blend::channels(color);
++        let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
++        let contrast = if is_subpixel {
++            correction.subpixel_enhanced_contrast
++        } else {
++            correction.grayscale_enhanced_contrast
++        } * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
++        let [x, y, z, w] = correction.gamma_ratios;
++        let weight_for = |brightness: f32, coverage: usize| {
++            let coverage = coverage as f32 / 255.0;
++            let contrasted = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
++            let gamma = (x * brightness + y) * contrasted + (z * brightness + w);
++            let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
++            blend::weight(corrected.clamp(0.0, 1.0) * alpha)
++        };
++        if is_subpixel {
++            let table = |channel_idx: usize, channel_brightness: f32| {
++                let channel = base_channels[channel_idx];
++                std::array::from_fn(|coverage| {
++                    let weight = weight_for(channel_brightness, coverage);
++                    [
++                        blend::upper_half(channel, weight) + blend::ROUND,
++                        blend::FULL - weight,
++                    ]
++                })
++            };
++            let channels = Box::new([table(0, b), table(1, g), table(2, r)]);
++            Self::Subpixel { channels }
++        } else {
++            let mut source = [[0u16; 4]; 256];
++            let mut keep = [0u16; 256];
++            for coverage in 0..256 {
++                let weight = weight_for(brightness, coverage);
++                source[coverage] =
++                    base_channels.map(|channel| blend::upper_half(channel, weight) + blend::ROUND);
++                keep[coverage] = blend::FULL - weight;
++            }
++            let opaque_pixel = (keep[255] == 0)
++                .then(|| u32::from_le_bytes(source[255].map(|channel| (channel >> 8) as u8)));
++            Self::Monochrome(Box::new(MonoTable {
++                source,
++                keep,
++                opaque_pixel,
++            }))
++        }
++    }
++
++    #[inline(never)]
++    fn blend_monochrome(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u8>) {
++        let Self::Monochrome(table) = self else {
++            return;
++        };
++        let MonoTable {
++            source,
++            keep,
++            opaque_pixel,
++        } = &**table;
++        if tile.is_padded {
++            with_whole_blocks(pixels, stride, &tile, |mut pixels| {
++                let width = tile.width.next_multiple_of(BLOCK);
++                let mut texels = tile.texels;
++                for _ in 0..tile.height {
++                    let blocks = texels[..width].as_chunks::<BLOCK>().0;
++                    for (block, cov) in pixels[..width]
++                        .as_chunks_mut::<BLOCK>()
++                        .0
++                        .iter_mut()
++                        .zip(blocks)
++                    {
++                        if *cov == [0; BLOCK] {
++                            continue;
++                        }
++                        if let Some(opaque) = *opaque_pixel
++                            && *cov == [255; BLOCK]
++                        {
++                            *block = [opaque; BLOCK];
++                            continue;
++                        }
++                        let sources = cov.map(|c| source[usize::from(c)]);
++                        let keeps = cov.map(|c| [keep[usize::from(c)]; 4]);
++                        blend_precomputed_block(block, &sources, &keeps);
++                    }
++                    texels = texels.get(tile.stride..).unwrap_or_default();
++                    pixels = pixels.get_mut(stride..).unwrap_or_default();
++                }
++            });
++            return;
++        }
++        let width = tile.width;
++        let mut pixels = pixels;
++        let mut texels = tile.texels;
++        for _ in 0..tile.height {
++            let (pixel_blocks, pixel_tail) = pixels[..width].as_chunks_mut::<BLOCK>();
++            let (cov_blocks, cov_tail) = texels[..width].as_chunks::<BLOCK>();
++            for (block, cov) in pixel_blocks.iter_mut().zip(cov_blocks) {
++                if *cov == [0; BLOCK] {
++                    continue;
++                }
++                if let Some(opaque) = *opaque_pixel
++                    && *cov == [255; BLOCK]
++                {
++                    *block = [opaque; BLOCK];
++                    continue;
++                }
++                let sources = cov.map(|c| source[usize::from(c)]);
++                let keeps = cov.map(|c| [keep[usize::from(c)]; 4]);
++                blend_precomputed_block(block, &sources, &keeps);
++            }
++            for (pixel, &c) in pixel_tail.iter_mut().zip(cov_tail) {
++                if c == 0 {
++                    continue;
++                }
++                if let Some(opaque) = *opaque_pixel
++                    && c == 255
++                {
++                    *pixel = opaque;
++                    continue;
++                }
++                *pixel = blend_mono_pixel(*pixel, source[usize::from(c)], keep[usize::from(c)]);
++            }
++            texels = texels.get(tile.stride..).unwrap_or_default();
++            pixels = pixels.get_mut(stride..).unwrap_or_default();
++        }
++    }
++
++    fn blend_subpixel(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u32>, is_bgr: bool) {
++        let Self::Subpixel { channels } = self else {
++            return;
++        };
++        if is_bgr {
++            blend_subpixel_order::<true>(pixels, stride, tile, channels);
++        } else {
++            blend_subpixel_order::<false>(pixels, stride, tile, channels);
++        }
++    }
++}
++
++#[cfg(not(target_arch = "x86_64"))]
+ impl Ink {
+-    /// Follows `apply_contrast_and_gamma_correction` in the shaders of `gpui_renderer_wgpu`.
+     fn new(color: Color, is_subpixel: bool, correction: &GlyphCorrection) -> Self {
+         let [b, g, r, alpha] = color;
+         let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
+@@ -159,11 +317,13 @@ impl Ink {
+         let [weights] = self.weights.as_slice() else {
+             return;
+         };
+-        for_each_block(pixels, stride, tile, |pixels, coverage| {
+-            if *coverage != [0; BLOCK] {
+-                let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
+-                blend::blend_weighted(pixels, &self.channels, &weights);
+-            }
++        with_whole_blocks(pixels, stride, &tile, |pixels| {
++            for_each_block(pixels, stride, tile, |pixels, coverage| {
++                if *coverage != [0; BLOCK] {
++                    let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
++                    blend::blend_weighted(pixels, &self.channels, &weights);
++                }
++            });
+         });
+     }
+ 
+@@ -172,26 +332,26 @@ impl Ink {
+         let [blue, green, red] = self.weights.as_slice() else {
+             return;
+         };
+-        for_each_block(pixels, stride, tile, |pixels, coverage| {
+-            let [a, b, c, d] = *coverage;
+-            if (a | b | c | d) & 0x00ff_ffff == 0 {
+-                return;
+-            }
+-            let weights = coverage.map(|coverage| {
+-                let [mut b, g, mut r, _] = coverage.to_le_bytes().map(usize::from);
+-                if is_bgr {
+-                    std::mem::swap(&mut b, &mut r);
++        with_whole_blocks(pixels, stride, &tile, |pixels| {
++            for_each_block(pixels, stride, tile, |pixels, coverage| {
++                let [a, b, c, d] = *coverage;
++                if (a | b | c | d) & 0x00ff_ffff == 0 {
++                    return;
+                 }
+-                // The window stays as transparent as it is.
+-                [blue[b][0], green[g][0], red[r][0], 0]
++                let weights = coverage.map(|coverage| {
++                    let [mut b, g, mut r, _] = coverage.to_le_bytes().map(usize::from);
++                    if is_bgr {
++                        std::mem::swap(&mut b, &mut r);
++                    }
++                    [blue[b][0], green[g][0], red[r][0], 0]
++                });
++                blend::blend_weighted(pixels, &self.channels, &weights);
+             });
+-            blend::blend_weighted(pixels, &self.channels, &weights);
+         });
+     }
+ }
+ 
+-/// Calls `blend` for every block of a tile and the pixels under it. The tile starts at the first
+-/// of `pixels`, whose rows are `stride` apart.
++#[cfg(not(target_arch = "x86_64"))]
+ #[inline(always)]
+ fn for_each_block<T: Texel>(
+     mut pixels: &mut [u32],
+@@ -212,8 +372,6 @@ fn for_each_block<T: Texel>(
+     }
+ }
+ 
+-/// Calls `blend` with pixels that go on long enough for a tile in whole blocks. In the bottom
+-/// right corner of the canvas, that takes a copy.
+ fn with_whole_blocks<T>(
+     pixels: &mut [u32],
+     stride: usize,
+@@ -230,39 +388,161 @@ fn with_whole_blocks<T>(
+     pixels.copy_from_slice(&copy[..pixels.len()]);
+ }
+ 
+-/// Whether a sprite can cover a pixel of `region`. Of a frame that changed in a few places, most
+-/// can't, so this comes before anything that takes longer.
+-fn reaches(
+-    bounds: &Bounds<ScaledPixels>,
+-    transformation: &TransformationMatrix,
+-    region: DamageRegion,
+-) -> bool {
+-    let Bounds { origin, size } = transformed_bounds(transformation, *bounds);
+-    let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
+-    left <= region.right as f32
+-        && top <= region.bottom as f32
+-        && left + size.width.as_f32() >= region.left as f32
+-        && top + size.height.as_f32() >= region.top as f32
++#[cfg(target_arch = "x86_64")]
++#[inline(never)]
++fn blend_subpixel_order<const BGR: bool>(
++    pixels: &mut [u32],
++    stride: usize,
++    tile: Tile<'_, u32>,
++    channels: &[[[u16; 2]; 256]; 3],
++) {
++    let [blue, green, red] = channels;
++    if tile.is_padded {
++        with_whole_blocks(pixels, stride, &tile, |mut pixels| {
++            let width = tile.width.next_multiple_of(BLOCK);
++            let mut texels = tile.texels;
++            for _ in 0..tile.height {
++                let blocks = texels[..width].as_chunks::<BLOCK>().0;
++                for (block, cov_block) in pixels[..width]
++                    .as_chunks_mut::<BLOCK>()
++                    .0
++                    .iter_mut()
++                    .zip(blocks)
++                {
++                    let [c0, c1, c2, c3] = *cov_block;
++                    if (c0 | c1 | c2 | c3) & 0x00ff_ffff == 0 {
++                        continue;
++                    }
++                    let mut sources = [[0u16; 4]; BLOCK];
++                    let mut keeps = [[0u16; 4]; BLOCK];
++                    for ((src, keep), &cov) in sources.iter_mut().zip(&mut keeps).zip(cov_block) {
++                        let [b, g, r, _] = cov.to_le_bytes().map(usize::from);
++                        let (b, r) = if BGR { (r, b) } else { (b, r) };
++                        let [bs, bk] = blue[b];
++                        let [gs, gk] = green[g];
++                        let [rs, rk] = red[r];
++                        *src = [bs, gs, rs, blend::ROUND];
++                        *keep = [bk, gk, rk, blend::FULL];
++                    }
++                    blend_subpixel_block(block, &sources, &keeps);
++                }
++                texels = texels.get(tile.stride..).unwrap_or_default();
++                pixels = pixels.get_mut(stride..).unwrap_or_default();
++            }
++        });
++        return;
++    }
++    let width = tile.width;
++    let mut pixels = pixels;
++    let mut texels = tile.texels;
++    for _ in 0..tile.height {
++        let (pixel_blocks, pixel_tail) = pixels[..width].as_chunks_mut::<BLOCK>();
++        let (cov_blocks, cov_tail) = texels[..width].as_chunks::<BLOCK>();
++        for (block, cov_block) in pixel_blocks.iter_mut().zip(cov_blocks) {
++            let [c0, c1, c2, c3] = *cov_block;
++            if (c0 | c1 | c2 | c3) & 0x00ff_ffff == 0 {
++                continue;
++            }
++            let mut sources = [[0u16; 4]; BLOCK];
++            let mut keeps = [[0u16; 4]; BLOCK];
++            for ((src, keep), &cov) in sources.iter_mut().zip(&mut keeps).zip(cov_block) {
++                let [b, g, r, _] = cov.to_le_bytes().map(usize::from);
++                let (b, r) = if BGR { (r, b) } else { (b, r) };
++                let [bs, bk] = blue[b];
++                let [gs, gk] = green[g];
++                let [rs, rk] = red[r];
++                *src = [bs, gs, rs, blend::ROUND];
++                *keep = [bk, gk, rk, blend::FULL];
++            }
++            blend_subpixel_block(block, &sources, &keeps);
++        }
++        for (pixel, &coverage) in pixel_tail.iter_mut().zip(cov_tail) {
++            if coverage & 0x00ff_ffff == 0 {
++                continue;
++            }
++            let [b, g, r, _] = coverage.to_le_bytes().map(usize::from);
++            let (b, r) = if BGR { (r, b) } else { (b, r) };
++            *pixel = blend_subpixel_pixel(*pixel, blue[b], green[g], red[r]);
++        }
++        texels = texels.get(tile.stride..).unwrap_or_default();
++        pixels = pixels.get_mut(stride..).unwrap_or_default();
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++#[inline(never)]
++fn blend_precomputed_block(
++    pixels: &mut [u32; BLOCK],
++    source: &[Channels; BLOCK],
++    keep: &[Channels; BLOCK],
++) {
++    blend_precomputed_block_inner(pixels, source, keep);
++}
++
++#[cfg(target_arch = "x86_64")]
++#[inline(always)]
++fn blend_subpixel_block(
++    pixels: &mut [u32; BLOCK],
++    source: &[Channels; BLOCK],
++    keep: &[Channels; BLOCK],
++) {
++    blend_precomputed_block_inner(pixels, source, keep);
++}
++
++#[cfg(target_arch = "x86_64")]
++#[inline(always)]
++fn blend_precomputed_block_inner(
++    pixels: &mut [u32; BLOCK],
++    source: &[Channels; BLOCK],
++    keep: &[Channels; BLOCK],
++) {
++    let mut bytes = pixels.map(u32::to_le_bytes);
++    for ((byte, source), keep) in bytes
++        .as_flattened_mut()
++        .iter_mut()
++        .zip(source.as_flattened())
++        .zip(keep.as_flattened())
++    {
++        *byte = ((source + blend::upper_half(blend::widen(*byte), *keep)) >> 8) as u8;
++    }
++    *pixels = bytes.map(u32::from_le_bytes);
++}
++
++#[cfg(target_arch = "x86_64")]
++#[inline(always)]
++fn blend_mono_pixel(pixel: u32, source: Channels, keep: u16) -> u32 {
++    let [b, g, r, a] = pixel.to_le_bytes();
++    u32::from_le_bytes([
++        ((source[0] + blend::upper_half(blend::widen(b), keep)) >> 8) as u8,
++        ((source[1] + blend::upper_half(blend::widen(g), keep)) >> 8) as u8,
++        ((source[2] + blend::upper_half(blend::widen(r), keep)) >> 8) as u8,
++        ((source[3] + blend::upper_half(blend::widen(a), keep)) >> 8) as u8,
++    ])
++}
++
++#[cfg(target_arch = "x86_64")]
++#[inline(always)]
++fn blend_subpixel_pixel(pixel: u32, blue: [u16; 2], green: [u16; 2], red: [u16; 2]) -> u32 {
++    let [b, g, r, a] = pixel.to_le_bytes();
++    u32::from_le_bytes([
++        ((blue[0] + blend::upper_half(blend::widen(b), blue[1])) >> 8) as u8,
++        ((green[0] + blend::upper_half(blend::widen(g), green[1])) >> 8) as u8,
++        ((red[0] + blend::upper_half(blend::widen(r), red[1])) >> 8) as u8,
++        a,
++    ])
+ }
+ 
+-/// Finds out which pixels a sprite covers, and makes a tile with their coverage.
+ fn place<'a, T: Texel>(
+     tile: Tile<'a, T>,
+     bounds: &Bounds<ScaledPixels>,
+-    mask: &ContentMask<ScaledPixels>,
++    transformed: &Bounds<ScaledPixels>,
+     transformation: &TransformationMatrix,
+-    region: DamageRegion,
++    area: DamageRegion,
+     buffer: &'a mut Vec<T>,
+-) -> Option<(DamageRegion, Tile<'a, T>)> {
+-    let transformed = transformed_bounds(transformation, *bounds);
+-    let area = covered(&transformed, mask, region);
+-    if area.is_empty() {
+-        return None;
+-    }
++) -> Option<Tile<'a, T>> {
+     let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+     if xy != 0.0 || yx != 0.0 {
+-        let tile = rotate(tile, bounds, transformation, area, buffer)?;
+-        return Some((area, tile));
++        return rotate(tile, bounds, transformation, area, buffer);
+     }
+     let origin = transformed.origin.map(|position| position.as_f32());
+     let size = transformed.size.map(|length| length.as_f32());
+@@ -281,8 +561,14 @@ fn place<'a, T: Texel>(
+         (range.start - start as i32) as usize..(range.end - start as i32) as usize
+     };
+     if shrinks_by(1) {
+-        let part = tile.part(from(origin.x, &columns), from(origin.y, &rows), buffer);
+-        return Some((area, part));
++        let part = tile.part(from(origin.x, &columns), from(origin.y, &rows));
++        #[cfg(not(target_arch = "x86_64"))]
++        if !part.is_padded {
++            return Some(Tile::build(buffer, part.width, part.height, |y, row| {
++                row.copy_from_slice(&part.row(y)[..part.width]);
++            }));
++        }
++        return Some(part);
+     }
+     // GPUI rasterizes icons at twice their size.
+     if shrinks_by(2) {
+@@ -290,7 +576,7 @@ fn place<'a, T: Texel>(
+         let part = Tile::build(buffer, columns.len(), rows.len(), |y, row| {
+             tile.halve_row(columns.clone(), rows.start + y, row);
+         });
+-        return Some((area, part));
++        return Some(part);
+     }
+     // A mirrored sprite starts at its right or bottom edge.
+     let along = |scale: f32, start: f32, length: f32| {
+@@ -305,11 +591,13 @@ fn place<'a, T: Texel>(
+     let (across, down) = (columns.len(), rows.len());
+     let columns = Position::along(columns, left, width, tile.width);
+     let mut scaler = Scaler::new(columns, tile.width);
+-    let rows = Position::along(rows, top, height, tile.height).collect::<Vec<_>>();
+-    let scaled = Tile::build(buffer, across, down, |y, row| {
+-        scaler.sample_row(&tile, rows[y], row);
++    let mut rows = Position::along(rows, top, height, tile.height);
++    let scaled = Tile::build(buffer, across, down, |_, row| {
++        if let Some(y) = rows.next() {
++            scaler.sample_row(&tile, y, row);
++        }
+     });
+-    Some((area, scaled))
++    Some(scaled)
+ }
+ 
+ fn rotate<'a, T: Texel>(
+@@ -411,3 +699,494 @@ pub(crate) fn transformed_bounds(
+         rest.iter().fold(first, |max, p| max.max(p)),
+     )
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::CpuRenderer;
++    use gpui::{
++        AtlasKey, ContentMask, DevicePixels, FontId, GlyphId, Pixels, PlatformAtlas as _, Point,
++        Primitive, RenderGlyphParams, Scene, hsla, point, size,
++    };
++
++    fn reference_weight(
++        color: Color,
++        brightness: f32,
++        contrast: f32,
++        correction: &GlyphCorrection,
++        coverage: usize,
++    ) -> u16 {
++        let [x, y, z, w] = correction.gamma_ratios;
++        let coverage = coverage as f32 / 255.0;
++        let contrasted = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
++        let gamma = (x * brightness + y) * contrasted + (z * brightness + w);
++        let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
++        blend::weight(corrected.clamp(0.0, 1.0) * color[3])
++    }
++
++    fn reference_mono_blend(
++        pixels: &mut [u32],
++        stride: usize,
++        tile: Tile<'_, u8>,
++        color: Hsla,
++        correction: &GlyphCorrection,
++    ) {
++        let color = blend::color(color);
++        let [b, g, r, _] = color;
++        let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
++        let contrast =
++            correction.grayscale_enhanced_contrast * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
++        let ch = blend::channels(color);
++        for row in 0..tile.height {
++            for col in 0..tile.width {
++                let cov = tile.texels[row * tile.stride + col];
++                if cov == 0 {
++                    continue;
++                }
++                let weight = reference_weight(color, brightness, contrast, correction, cov.into());
++                let pixel = &mut pixels[row * stride + col];
++                let mut bytes = pixel.to_le_bytes();
++                for (byte, &c) in bytes.iter_mut().zip(&ch) {
++                    *byte = blend::mix(c, weight, *byte);
++                }
++                *pixel = u32::from_le_bytes(bytes);
++            }
++        }
++    }
++
++    fn reference_subpixel_blend(
++        pixels: &mut [u32],
++        stride: usize,
++        tile: Tile<'_, u32>,
++        color: Hsla,
++        correction: &GlyphCorrection,
++        is_bgr: bool,
++    ) {
++        let color = blend::color(color);
++        let [b, g, r, _] = color;
++        let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
++        let contrast =
++            correction.subpixel_enhanced_contrast * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
++        let ch = blend::channels(color);
++        for row in 0..tile.height {
++            for col in 0..tile.width {
++                let cov = tile.texels[row * tile.stride + col];
++                if cov & 0x00ff_ffff == 0 {
++                    continue;
++                }
++                let [mut cb, cg, mut cr, _] = cov.to_le_bytes().map(usize::from);
++                if is_bgr {
++                    std::mem::swap(&mut cb, &mut cr);
++                }
++                let wb = reference_weight(color, b, contrast, correction, cb);
++                let wg = reference_weight(color, g, contrast, correction, cg);
++                let wr = reference_weight(color, r, contrast, correction, cr);
++                let pixel = &mut pixels[row * stride + col];
++                let [pb, pg, pr, pa] = pixel.to_le_bytes();
++                *pixel = u32::from_le_bytes([
++                    blend::mix(ch[0], wb, pb),
++                    blend::mix(ch[1], wg, pg),
++                    blend::mix(ch[2], wr, pr),
++                    blend::mix(ch[3], 0, pa),
++                ]);
++            }
++        }
++    }
++
++    fn test_colors() -> [Hsla; 6] {
++        [
++            hsla(0.0, 0.0, 0.0, 1.0),
++            hsla(0.0, 0.0, 1.0, 1.0),
++            hsla(0.58, 0.72, 0.68, 1.0),
++            hsla(0.08, 0.85, 0.55, 0.737),
++            hsla(0.35, 0.55, 0.42, 0.5),
++            hsla(0.80, 0.40, 0.60, 0.0),
++        ]
++    }
++
++    fn base_canvas(len: usize) -> Vec<u32> {
++        (0..len)
++            .map(|i| {
++                let b = (i.wrapping_mul(37) & 0xff) as u8;
++                let g = (i.wrapping_mul(73).wrapping_add(19) & 0xff) as u8;
++                let r = (!b).wrapping_add(g);
++                let a = [0x00, 0x55, 0x80, 0xff][i % 4];
++                u32::from_le_bytes([b, g, r, a])
++            })
++            .collect()
++    }
++
++    #[test]
++    fn precomputed_source_and_keep_never_overflow_and_match_mix() {
++        for ch in [0u16, 1, 128, 32768, 65280, u16::MAX] {
++            for byte in [0u8, 1, 64, 127, 128, 254, 255] {
++                let wide = blend::widen(byte);
++                for w in (0..=blend::FULL)
++                    .step_by(257)
++                    .chain([blend::FULL - 1, blend::FULL])
++                {
++                    let source = blend::upper_half(ch, w) + blend::ROUND;
++                    let keep = blend::FULL - w;
++                    let other = blend::upper_half(wide, keep);
++                    assert!(
++                        u32::from(source) + u32::from(other) <= u32::from(u16::MAX),
++                        "overflow for ch={ch} byte={byte} w={w}"
++                    );
++                    let got = ((source + other) >> 8) as u8;
++                    assert_eq!(got, blend::mix(ch, w, byte), "ch={ch} byte={byte} w={w}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn monochrome_blend_matches_reference_across_widths_coverages_and_colors() {
++        let correction = GlyphCorrection::from_env();
++        let stride = 25;
++        let texels: Vec<u8> = (0..256).map(|i| i as u8).collect();
++        for color in test_colors() {
++            let ink = Ink::new(blend::color(color), false, &correction);
++            for width in 1..=19 {
++                let height = 4;
++                let tile = Tile {
++                    texels: &texels,
++                    stride: 19,
++                    width,
++                    height,
++                    is_padded: false,
++                };
++                let mut got = base_canvas(stride * height);
++                let mut expected = got.clone();
++                ink.blend_monochrome(&mut got, stride, tile);
++                reference_mono_blend(&mut expected, stride, tile, color, &correction);
++                assert_eq!(got, expected, "color={color:?} width={width}");
++            }
++        }
++        let solid = [255u8; 32];
++        let edge_coverages = [0u8, 1, 127, 255, 255, 255, 255, 0, 255, 0, 255, 255];
++        for color in test_colors() {
++            let ink = Ink::new(blend::color(color), false, &correction);
++            for cov in [&solid[..], &edge_coverages[..]] {
++                let tile = Tile {
++                    texels: cov,
++                    stride: cov.len(),
++                    width: cov.len(),
++                    height: 1,
++                    is_padded: false,
++                };
++                let mut got = base_canvas(cov.len() + 3);
++                let mut expected = got.clone();
++                ink.blend_monochrome(&mut got, cov.len() + 3, tile);
++                reference_mono_blend(&mut expected, cov.len() + 3, tile, color, &correction);
++                assert_eq!(got, expected, "color={color:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn subpixel_blend_matches_reference_for_rgb_and_bgr_and_preserves_alpha() {
++        let correction = GlyphCorrection::from_env();
++        let stride = 25;
++        let samples = [0u8, 1, 63, 128, 254, 255];
++        let mut texels = Vec::new();
++        for &b in &samples {
++            for &g in &samples {
++                for &r in &samples {
++                    let garbage = (b ^ g ^ r).wrapping_add(1);
++                    texels.push(u32::from_le_bytes([b, g, r, garbage]));
++                }
++            }
++        }
++        for is_bgr in [false, true] {
++            for color in test_colors() {
++                let ink = Ink::new(blend::color(color), true, &correction);
++                for width in 1..=19 {
++                    let height = 6;
++                    let tile = Tile {
++                        texels: &texels,
++                        stride: 21,
++                        width,
++                        height,
++                        is_padded: false,
++                    };
++                    let mut got = base_canvas(stride * height);
++                    let mut expected = got.clone();
++                    ink.blend_subpixel(&mut got, stride, tile, is_bgr);
++                    reference_subpixel_blend(
++                        &mut expected,
++                        stride,
++                        tile,
++                        color,
++                        &correction,
++                        is_bgr,
++                    );
++                    assert_eq!(got, expected, "bgr={is_bgr} color={color:?} width={width}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn clipped_transformed_and_multi_color_glyph_runs_match_reference() {
++        let mut renderer = CpuRenderer::default();
++        let mono_w = 10;
++        let mono_h = 8;
++        let mono_bytes: Vec<u8> = (0..mono_w * mono_h)
++            .map(|i| ((i * 29 + 13) % 256) as u8)
++            .collect();
++        let mono_key = AtlasKey::Glyph(RenderGlyphParams {
++            font_id: FontId(0),
++            glyph_id: GlyphId(7),
++            font_size: Pixels::from(12.0),
++            subpixel_variant: Point::default(),
++            scale_factor: 1.0,
++            is_emoji: false,
++            subpixel_rendering: false,
++            dilation: 0,
++        });
++        let mono_tile = renderer
++            .sprite_atlas()
++            .get_or_insert_with(mono_key, &mut || {
++                Ok(Some((
++                    size(DevicePixels(mono_w as i32), DevicePixels(mono_h as i32)),
++                    mono_bytes.clone().into(),
++                )))
++            })
++            .unwrap()
++            .unwrap();
++
++        let sub_bytes: Vec<u8> = (0..mono_w * mono_h * 4)
++            .map(|i| ((i * 53 + 7) % 256) as u8)
++            .collect();
++        let sub_key = AtlasKey::Glyph(RenderGlyphParams {
++            font_id: FontId(1),
++            glyph_id: GlyphId(9),
++            font_size: Pixels::from(12.0),
++            subpixel_variant: Point::default(),
++            scale_factor: 1.0,
++            is_emoji: false,
++            subpixel_rendering: true,
++            dilation: 0,
++        });
++        let sub_tile = renderer
++            .sprite_atlas()
++            .get_or_insert_with(sub_key, &mut || {
++                Ok(Some((
++                    size(DevicePixels(mono_w as i32), DevicePixels(mono_h as i32)),
++                    sub_bytes.clone().into(),
++                )))
++            })
++            .unwrap()
++            .unwrap();
++
++        let w = 64usize;
++        let h = 48usize;
++        let colors = test_colors();
++        let mut scene = Scene::default();
++        for clip_left in [0.0f32, 1.0, 2.0, 3.0] {
++            let x = 2.0 + clip_left * 14.0;
++            let bounds = Bounds {
++                origin: point(x.into(), 2.0.into()),
++                size: size((mono_w as f32).into(), (mono_h as f32).into()),
++            };
++            let mask = ContentMask {
++                bounds: Bounds {
++                    origin: point((x + clip_left).into(), 3.0.into()),
++                    size: size((mono_w as f32 - clip_left - 1.0).into(), 5.0.into()),
++                },
++            };
++            scene.insert_primitive(Primitive::from(MonochromeSprite {
++                order: 0,
++                animation: Default::default(),
++                tile: mono_tile,
++                bounds,
++                content_mask: mask,
++                color: colors[2],
++                transformation: TransformationMatrix::unit(),
++            }));
++            scene.insert_primitive(Primitive::from(SubpixelSprite {
++                order: 1,
++                pad: 0,
++                tile: sub_tile,
++                bounds: Bounds {
++                    origin: point(x.into(), 14.0.into()),
++                    size: bounds.size,
++                },
++                content_mask: ContentMask {
++                    bounds: Bounds {
++                        origin: point((x + clip_left).into(), 15.0.into()),
++                        size: mask.bounds.size,
++                    },
++                },
++                color: colors[2],
++                transformation: TransformationMatrix::unit(),
++            }));
++        }
++        let corner_bounds = Bounds {
++            origin: point(((w - 3) as f32).into(), ((h - 3) as f32).into()),
++            size: size((mono_w as f32).into(), (mono_h as f32).into()),
++        };
++        let whole_mask = ContentMask {
++            bounds: Bounds {
++                origin: point(0.0.into(), 0.0.into()),
++                size: size((w as f32).into(), (h as f32).into()),
++            },
++        };
++        scene.insert_primitive(Primitive::from(MonochromeSprite {
++            order: 2,
++            animation: Default::default(),
++            tile: mono_tile,
++            bounds: corner_bounds,
++            content_mask: whole_mask,
++            color: colors[1],
++            transformation: TransformationMatrix::unit(),
++        }));
++        scene.insert_primitive(Primitive::from(SubpixelSprite {
++            order: 3,
++            pad: 0,
++            tile: sub_tile,
++            bounds: corner_bounds,
++            content_mask: whole_mask,
++            color: colors[3],
++            transformation: TransformationMatrix::unit(),
++        }));
++        scene.insert_primitive(Primitive::from(MonochromeSprite {
++            order: 4,
++            animation: Default::default(),
++            tile: mono_tile,
++            bounds: Bounds {
++                origin: point(4.0.into(), 28.0.into()),
++                size: size(5.0.into(), 4.0.into()),
++            },
++            content_mask: whole_mask,
++            color: colors[4],
++            transformation: TransformationMatrix::unit(),
++        }));
++        scene.insert_primitive(Primitive::from(MonochromeSprite {
++            order: 5,
++            animation: Default::default(),
++            tile: mono_tile,
++            bounds: Bounds {
++                origin: point(16.0.into(), 28.0.into()),
++                size: size(13.7.into(), 11.3.into()),
++            },
++            content_mask: whole_mask,
++            color: colors[2],
++            transformation: TransformationMatrix::unit(),
++        }));
++        scene.insert_primitive(Primitive::from(MonochromeSprite {
++            order: 6,
++            animation: Default::default(),
++            tile: mono_tile,
++            bounds: Bounds {
++                origin: point(36.0.into(), 28.0.into()),
++                size: size(9.0.into(), 7.0.into()),
++            },
++            content_mask: whole_mask,
++            color: colors[3],
++            transformation: TransformationMatrix::unit()
++                .scale(gpui::size(-1.0, 1.0))
++                .translate(point(81.0.into(), 0.0.into())),
++        }));
++        scene.finish();
++
++        let mut pixels = vec![0xff10_2030u32; w * h];
++        renderer.draw(&scene, Canvas::new(&mut pixels, w, h), 1);
++        assert!(pixels.iter().any(|&p| p != 0xff00_0000));
++
++        let correction = GlyphCorrection::from_env();
++        let mut expected = vec![0u32; w * h];
++        let mono_full = Tile {
++            texels: &mono_bytes,
++            stride: mono_w,
++            width: mono_w,
++            height: mono_h,
++            is_padded: false,
++        };
++        let sub_texels: Vec<u32> = sub_bytes
++            .as_chunks::<4>()
++            .0
++            .iter()
++            .map(|&b| u32::from_le_bytes(b))
++            .collect();
++        let sub_full = Tile {
++            texels: &sub_texels,
++            stride: mono_w,
++            width: mono_w,
++            height: mono_h,
++            is_padded: false,
++        };
++        for clip_left in [0usize, 1, 2, 3] {
++            let x = 2 + clip_left * 14;
++            let cw = mono_w - clip_left - 1;
++            let mono_part = Tile {
++                texels: &mono_bytes[mono_w + clip_left..],
++                stride: mono_w,
++                width: cw,
++                height: 5,
++                is_padded: false,
++            };
++            reference_mono_blend(
++                &mut expected[3 * w + x + clip_left..],
++                w,
++                mono_part,
++                colors[2],
++                &correction,
++            );
++            let sub_part = Tile {
++                texels: &sub_texels[mono_w + clip_left..],
++                stride: mono_w,
++                width: cw,
++                height: 5,
++                is_padded: false,
++            };
++            reference_subpixel_blend(
++                &mut expected[15 * w + x + clip_left..],
++                w,
++                sub_part,
++                colors[2],
++                &correction,
++                false,
++            );
++        }
++        let corner_mono = Tile {
++            width: 3,
++            height: 3,
++            ..mono_full
++        };
++        let corner_sub = Tile {
++            width: 3,
++            height: 3,
++            ..sub_full
++        };
++        reference_mono_blend(
++            &mut expected[(h - 3) * w + (w - 3)..],
++            w,
++            corner_mono,
++            colors[1],
++            &correction,
++        );
++        reference_subpixel_blend(
++            &mut expected[(h - 3) * w + (w - 3)..],
++            w,
++            corner_sub,
++            colors[3],
++            &correction,
++            false,
++        );
++        for row in [3usize, 15] {
++            assert_eq!(
++                &pixels[row * w..(row + 5) * w],
++                &expected[row * w..(row + 5) * w],
++                "clipped row {row}"
++            );
++        }
++        for row in h - 3..h {
++            assert_eq!(
++                &pixels[row * w + (w - 3)..(row + 1) * w],
++                &expected[row * w + (w - 3)..(row + 1) * w],
++                "corner row {row}"
++            );
++        }
++    }
++}
+diff --git a/crates/gpui_renderer_cpu/src/sample.rs b/crates/gpui_renderer_cpu/src/sample.rs
+index 196179f27..0462392ce 100644
+--- a/crates/gpui_renderer_cpu/src/sample.rs
++++ b/crates/gpui_renderer_cpu/src/sample.rs
+@@ -304,26 +304,15 @@ impl<'a, T: Texel> Tile<'a, T> {
+ 
+     /// The part in `columns` and `rows`, in whole blocks. If the tile has other texels where a
+     /// block ends, `buffer` gets a copy.
+-    pub(crate) fn part<'b>(
+-        &self,
+-        columns: Range<usize>,
+-        rows: Range<usize>,
+-        buffer: &'b mut Vec<T>,
+-    ) -> Tile<'b, T>
+-    where
+-        'a: 'b,
+-    {
+-        if self.is_padded && columns.start.is_multiple_of(BLOCK) && columns.end == self.width {
+-            Tile {
+-                texels: &self.texels[rows.start * self.stride + columns.start..],
+-                width: columns.len(),
+-                height: rows.len(),
+-                ..*self
+-            }
+-        } else {
+-            Tile::build(buffer, columns.len(), rows.len(), |y, row| {
+-                row.copy_from_slice(&self.row(rows.start + y)[columns.clone()]);
+-            })
++    pub(crate) fn part(&self, columns: Range<usize>, rows: Range<usize>) -> Tile<'a, T> {
++        let is_padded =
++            self.is_padded && columns.start.is_multiple_of(BLOCK) && columns.end == self.width;
++        Tile {
++            texels: &self.texels[rows.start * self.stride + columns.start..],
++            width: columns.len(),
++            height: rows.len(),
++            is_padded,
++            ..*self
+         }
+     }
+ 

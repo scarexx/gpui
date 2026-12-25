@@ -1,0 +1,109 @@
+diff --git a/crates/gpui_renderer_cpu/src/blend.rs b/crates/gpui_renderer_cpu/src/blend.rs
+index 21b14b38f..64ee97b98 100644
+--- a/crates/gpui_renderer_cpu/src/blend.rs
++++ b/crates/gpui_renderer_cpu/src/blend.rs
+@@ -18,7 +18,7 @@ pub(crate) type Channels = [u16; 4];
+ pub(crate) const FULL: u16 = 0xff01;
+ 
+ /// Rounds a channel with 8 bits after the point, and adds what two products lose on average.
+-const ROUND: u16 = 0x80 + 1;
++pub(crate) const ROUND: u16 = 0x80 + 1;
+ 
+ /// How many pixels a [`Pattern`] repeats.
+ const PATTERN: usize = 16;
+@@ -227,10 +227,8 @@ fn blend_layers<const N: usize>(
+ }
+ 
+ /// Blends four colors over four pixels, each as strongly as its weight says.
+-///
+-/// This isn't inlined because LLVM only turns it into good SIMD code while it doesn't know where
+-/// the arguments come from.
+-#[inline(never)]
++#[cfg_attr(target_arch = "x86_64", inline(always))]
++#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+ pub(crate) fn blend_weighted(
+     pixels: &mut [u32; 4],
+     colors: &[Channels; 4],
+@@ -341,19 +339,33 @@ pub(crate) fn with_four(pixels: &mut [u32], first: usize, draw: impl FnOnce(&mut
+ /// Blends one color over a row, with a weight for every pixel. `pixels` can go on after them.
+ pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
+     let pixel = opaque_pixel(color);
+-    let colors = [channels(color); 4];
+-    for (index, weights) in weights.chunks(4).enumerate() {
+-        let weights = four_or_fewer(weights);
+-        if weights == [0; 4] {
++    let ch = channels(color);
++    let colors = [ch; 4];
++    let (weight_blocks, weight_tail) = weights.as_chunks::<4>();
++    let (pixel_blocks, pixel_tail) = pixels[..weights.len()].as_chunks_mut::<4>();
++    for (block, weights) in pixel_blocks.iter_mut().zip(weight_blocks) {
++        if *weights == [0; 4] {
++            continue;
++        }
++        if *weights == [FULL; 4] {
++            *block = [pixel; 4];
++        } else {
++            blend_weighted(block, &colors, &each_channel(*weights));
++        }
++    }
++    for (dest, &w) in pixel_tail.iter_mut().zip(weight_tail) {
++        if w == 0 {
+             continue;
+         }
+-        with_four(pixels, index * 4, |pixels| {
+-            if weights == [FULL; 4] {
+-                *pixels = [pixel; 4];
+-            } else {
+-                blend_weighted(pixels, &colors, &each_channel(weights));
++        if w == FULL {
++            *dest = pixel;
++        } else {
++            let mut bytes = dest.to_le_bytes();
++            for (byte, &color) in bytes.iter_mut().zip(&ch) {
++                *byte = mix(color, w, *byte);
+             }
+-        });
++            *dest = u32::from_le_bytes(bytes);
++        }
+     }
+ }
+ 
+@@ -458,4 +470,38 @@ mod tests {
+         );
+         assert_eq!(after[5..], before[5..]);
+     }
++
++    #[test]
++    fn blend_mask_matches_reference_across_lengths_and_mixed_weights() {
++        let before = pixels();
++        let colors_list = [
++            [0.0, 0.0, 0.0, 1.0],
++            [0.13, 0.47, 0.89, 1.0],
++            [0.25, 0.60, 0.95, 0.65],
++            [1.0, 1.0, 1.0, 1.0],
++        ];
++        let pattern = [0u16, 1, 128, 32768, 65000, FULL, 0, FULL, 4096];
++        for color in colors_list {
++            let ch = channels(color);
++            for len in 0..=25 {
++                let weights: Vec<u16> = (0..len)
++                    .map(|i| pattern[(i + len) % pattern.len()])
++                    .collect();
++                let mut got = before;
++                blend_mask(&mut got, color, &weights);
++                let mut expected = before;
++                for (dest, &w) in expected[..len].iter_mut().zip(&weights) {
++                    if w == 0 {
++                        continue;
++                    }
++                    let mut bytes = dest.to_le_bytes();
++                    for (byte, &c) in bytes.iter_mut().zip(&ch) {
++                        *byte = mix(c, w, *byte);
++                    }
++                    *dest = u32::from_le_bytes(bytes);
++                }
++                assert_eq!(got, expected, "color={color:?} len={len}");
++            }
++        }
++    }
+ }
