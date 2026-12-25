@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/scene/damage.rs b/crates/gpui/src/scene/damage.rs
-index 28c9c3ba1..7812483c8 100644
+index 28c9c3ba1..053d77251 100644
 --- a/crates/gpui/src/scene/damage.rs
 +++ b/crates/gpui/src/scene/damage.rs
 @@ -10,7 +10,8 @@ use super::painted_frame::has_outside_content;
@@ -471,7 +471,7 @@ index 28c9c3ba1..7812483c8 100644
  }
  
  /// Measures primitives by their index in the drawing order, which has to grow with every call.
-@@ -500,12 +554,124 @@ fn primitive_region(scene: &Scene, batch: &PrimitiveBatch, offset: usize) -> Dam
+@@ -500,12 +554,125 @@ fn primitive_region(scene: &Scene, batch: &PrimitiveBatch, offset: usize) -> Dam
      }
  }
  
@@ -494,12 +494,13 @@ index 28c9c3ba1..7812483c8 100644
 +    const ONE: u32 = 1.0f32.to_bits();
 +    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
 +    let [x, y] = transformation.translation;
-+    xx.to_bits() == ONE
-+        && xy.to_bits() == 0
-+        && yx.to_bits() == 0
-+        && yy.to_bits() == ONE
-+        && x.to_bits() == 0
-+        && y.to_bits() == 0
++    ((xx.to_bits() ^ ONE)
++        | xy.to_bits()
++        | yx.to_bits()
++        | (yy.to_bits() ^ ONE)
++        | x.to_bits()
++        | y.to_bits())
++        == 0
 +}
 +
 +fn shadow_key(shadow: &Shadow) -> u64 {
@@ -597,7 +598,7 @@ index 28c9c3ba1..7812483c8 100644
  }
  
  fn key(seed: u64, primitive: &impl Hash) -> u64 {
-@@ -568,7 +734,15 @@ fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
+@@ -568,7 +735,15 @@ fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
          color,
          transformation,
      } = sprite;
@@ -614,7 +615,7 @@ index 28c9c3ba1..7812483c8 100644
          .tile(tile)
          .bounds(bounds)
          .bounds(&content_mask.bounds)
-@@ -587,7 +761,15 @@ fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
+@@ -587,7 +762,15 @@ fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
          color,
          transformation,
      } = sprite;
@@ -631,7 +632,7 @@ index 28c9c3ba1..7812483c8 100644
          .tile(tile)
          .bounds(bounds)
          .bounds(&content_mask.bounds)
-@@ -666,74 +848,126 @@ impl Key {
+@@ -666,74 +849,128 @@ impl Key {
      }
  }
  
@@ -653,16 +654,22 @@ index 28c9c3ba1..7812483c8 100644
 +
 +#[inline(always)]
 +fn slot_index(slots: &[u64], mask: usize, epoch: u32, keys: &[u64], key: u64) -> usize {
++    debug_assert!(slots.len() > mask && (mask + 1).is_power_of_two());
 +    let mut slot = key as usize & mask;
 +    loop {
 +        let entry = slots[slot];
-+        if (entry >> 32) as u32 != epoch || keys[(entry as u32 & SLOT_INDEX_MASK) as usize] == key {
++        if (entry >> 32) as u32 != epoch {
++            return slot;
++        }
++        let idx = (entry as u32 & SLOT_INDEX_MASK) as usize;
++        if keys[idx] == key {
 +            return slot;
 +        }
 +        slot = (slot + 1) & mask;
 +    }
 +}
 +
++#[inline]
  fn measure_primitives(
 -    before: &[Painted],
 -    after: &mut [Painted],
@@ -676,16 +683,16 @@ index 28c9c3ba1..7812483c8 100644
 -        item.region = match before.get(index) {
 -            Some(last) if last.key == item.key => last.region,
 -            _ => measure(index),
+-        };
+-    }
 +    after_regions.clear();
-+    after_regions.reserve(after_keys.len());
-+    for (index, &key) in after_keys.iter().enumerate() {
-+        let region = if before_keys.get(index) == Some(&key) {
++    after_regions.extend(after_keys.iter().enumerate().map(|(index, &key)| {
++        if before_keys.get(index) == Some(&key) {
 +            before_regions[index]
 +        } else {
 +            measure(index)
-         };
-+        after_regions.push(region);
-     }
++        }
++    }));
  }
  
 -/// Covers every primitive that was added, removed or moved in the drawing order, and fills in the
@@ -756,11 +763,11 @@ index 28c9c3ba1..7812483c8 100644
 +        for &region in before_mid_regions {
 +            add(region);
 +        }
-+        for index in 0..after_mid_len {
++        after_regions.extend((0..after_mid_len).map(|index| {
 +            let region = measure(prefix + index);
-+            after_regions.push(region);
 +            add(region);
-+        }
++            region
++        }));
 +    } else {
 +        matches(before_mid, after_mid, scratch);
 +        let kept = if scratch.pairs.is_sorted_by_key(|&(old, _)| old) {
@@ -793,26 +800,24 @@ index 28c9c3ba1..7812483c8 100644
 +        }
 +        let mut kept_iter = kept.iter().copied();
 +        let mut next_kept = kept_iter.next();
-+        for index in 0..after_mid_len {
-+            match next_kept {
-+                Some((old, new)) if new == index => {
-+                    after_regions.push(before_mid_regions[old]);
-+                    next_kept = kept_iter.next();
-+                }
-+                _ => {
-+                    let region = measure(prefix + index);
-+                    after_regions.push(region);
-+                    add(region);
-+                }
++        after_regions.extend((0..after_mid_len).map(|index| match next_kept {
++            Some((old, new)) if new == index => {
++                next_kept = kept_iter.next();
++                before_mid_regions[old]
 +            }
-+        }
++            _ => {
++                let region = measure(prefix + index);
++                add(region);
++                region
++            }
++        }));
      }
 +
 +    after_regions.extend_from_slice(&before_regions[before_regions.len() - suffix..]);
  }
  
  /// The indices below `count` that aren't in `kept`, which grows.
-@@ -746,81 +980,80 @@ fn gaps(count: usize, kept: impl Iterator<Item = usize>) -> impl Iterator<Item =
+@@ -746,96 +983,95 @@ fn gaps(count: usize, kept: impl Iterator<Item = usize>) -> impl Iterator<Item =
      })
  }
  
@@ -857,12 +862,13 @@ index 28c9c3ba1..7812483c8 100644
 +    let epoch = scratch.epoch;
 +    let epoch_bits = u64::from(epoch) << 32;
 +    let mask = capacity - 1;
++    let slots = &mut scratch.slots[..capacity];
 +
 +    for (index, &key) in before.iter().enumerate().rev() {
-+        let slot = slot_index(&scratch.slots, mask, epoch, before, key);
-+        let entry = scratch.slots[slot];
++        let slot = slot_index(slots, mask, epoch, before, key);
++        let entry = slots[slot];
 +        if (entry >> 32) as u32 != epoch {
-+            scratch.slots[slot] = epoch_bits | (index as u64);
++            slots[slot] = epoch_bits | (index as u64);
 +        } else {
 +            let prev = entry as u32;
 +            let prev_index = prev & SLOT_INDEX_MASK;
@@ -899,7 +905,7 @@ index 28c9c3ba1..7812483c8 100644
 +                scratch.next.resize(index + 1, 0);
 +            }
 +            scratch.next[index] = prev_index | prev_has_next;
-+            scratch.slots[slot] = epoch_bits | u64::from(SLOT_HAS_NEXT) | (index as u64);
++            slots[slot] = epoch_bits | u64::from(SLOT_HAS_NEXT) | (index as u64);
          }
      }
  
@@ -914,8 +920,8 @@ index 28c9c3ba1..7812483c8 100644
 +    scratch.pairs.clear();
 +    scratch.pairs.reserve(before.len().min(after.len()));
 +    for (new_index, &key) in after.iter().enumerate() {
-+        let slot = slot_index(&scratch.slots, mask, epoch, before, key);
-+        let entry = scratch.slots[slot];
++        let slot = slot_index(slots, mask, epoch, before, key);
++        let entry = slots[slot];
 +        if (entry >> 32) as u32 == epoch {
 +            let low = entry as u32;
 +            if low & SLOT_PAIRED == 0 {
@@ -929,10 +935,9 @@ index 28c9c3ba1..7812483c8 100644
 +                    } else {
 +                        0
 +                    };
-+                    scratch.slots[slot] =
-+                        epoch_bits | u64::from(next_has_next) | u64::from(next_idx);
++                    slots[slot] = epoch_bits | u64::from(next_has_next) | u64::from(next_idx);
 +                } else {
-+                    scratch.slots[slot] = epoch_bits | u64::from(SLOT_PAIRED) | (old_index as u64);
++                    slots[slot] = epoch_bits | u64::from(SLOT_PAIRED) | (old_index as u64);
 +                }
 +            }
          }
@@ -945,6 +950,8 @@ index 28c9c3ba1..7812483c8 100644
 -    // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
 -    let mut tails: Vec<usize> = Vec::with_capacity(pairs.len());
 -    let mut previous = Vec::with_capacity(pairs.len());
+-    for (index, pair) in pairs.iter().enumerate() {
+-        // Most pairs come after all the ones before them.
 +fn longest_increasing<'a>(
 +    pairs: &'a mut [(usize, usize)],
 +    tails: &mut Vec<usize>,
@@ -953,13 +960,30 @@ index 28c9c3ba1..7812483c8 100644
 +    tails.clear();
 +    tails.reserve(pairs.len());
 +    previous.clear();
-+    previous.reserve(pairs.len());
-     for (index, pair) in pairs.iter().enumerate() {
--        // Most pairs come after all the ones before them.
++    previous.extend(pairs.iter().enumerate().map(|(index, pair)| {
          let length = match tails.last() {
              Some(&tail) if pairs[tail].0 < pair.0 => tails.len(),
              _ => tails.partition_point(|&tail| pairs[tail].0 < pair.0),
-@@ -1635,59 +1868,53 @@ mod tests {
+         };
+-        previous.push(if length == 0 {
++        let prev = if length == 0 {
+             usize::MAX
+         } else {
+             tails[length - 1]
+-        });
++        };
+         if length == tails.len() {
+             tails.push(index);
+         } else {
+             tails[length] = index;
+         }
+-    }
++        prev
++    }));
+     let mut start = pairs.len();
+     let mut index = tails.last().copied().unwrap_or(usize::MAX);
+     while index != usize::MAX {
+@@ -1635,59 +1871,53 @@ mod tests {
  
      #[test]
      fn keys_that_want_the_same_slot_are_told_apart() {
@@ -1045,7 +1069,7 @@ index 28c9c3ba1..7812483c8 100644
              [(1, 0), (0, 1), (5, 2), (6, 4), (2, 5), (4, 7)]
          );
      }
-@@ -1873,9 +2100,13 @@ mod tests {
+@@ -1873,9 +2103,13 @@ mod tests {
          let quads = [quad(5.0, 10.0)];
          assert_eq!(advance(&mut damage, &quads, target, 1), whole);
          assert!(advance(&mut damage, &quads, target, 1).is_empty());
@@ -1061,7 +1085,7 @@ index 28c9c3ba1..7812483c8 100644
          assert_eq!(advance(&mut damage, &quads, target, 1), whole);
      }
  
-@@ -1947,20 +2178,23 @@ mod tests {
+@@ -1947,20 +2181,23 @@ mod tests {
  
      #[test]
      fn only_primitives_that_changed_places_are_damaged() {
@@ -1094,7 +1118,7 @@ index 28c9c3ba1..7812483c8 100644
              damage.bounds
          };
          assert_eq!(
-@@ -1971,4 +2205,302 @@ mod tests {
+@@ -1971,4 +2208,302 @@ mod tests {
          assert_eq!(changed(&[7, 7, 1], &[7, 1]), region(7, 0, 8, 1));
          assert!(changed(&[1, 2, 2, 3], &[1, 2, 2, 3]).is_empty());
      }
