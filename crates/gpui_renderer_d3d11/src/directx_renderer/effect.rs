@@ -243,6 +243,12 @@ impl Effects {
         self.buffers.clear();
     }
 
+    pub(super) fn release_scratch(&mut self) {
+        self.snapshot = None;
+        self.pool.clear();
+        self.buffers.clear();
+    }
+
     /// Starts over on a new device. Compiled shaders are kept, so nothing has to wait for them again.
     pub(super) fn recreate(&mut self, device: &ID3D11Device) {
         *self = Self {
@@ -2193,6 +2199,27 @@ mod tests {
         // Red gets the green, green the blue and blue the red of cyan.
         assert_eq!(pixel(&image, 16, 32), [0, 255, 255, 255]);
         assert_ne!(pixel(&image, 16, 32), MAGENTA);
+        Ok(())
+    }
+
+    #[test]
+    fn release_buffers_drops_effect_scratch_and_keeps_programs() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let scene = scene([test_effects::inversion([0., 0., 64., 64.], SIZE)]);
+        let before = render(&mut renderer, &scene)?;
+        assert!(renderer.effects.snapshot.is_some());
+        assert!(!renderer.effects.programs.is_empty());
+
+        renderer.release_buffers();
+        assert!(renderer.effects.snapshot.is_none());
+        assert!(renderer.effects.pool.is_empty());
+        assert!(renderer.effects.buffers.is_empty());
+        assert!(!renderer.effects.programs.is_empty());
+
+        renderer.ensure_resources()?;
+        let after = render(&mut renderer, &scene)?;
+        assert!(after == before);
+        assert!(renderer.effects.snapshot.is_some());
         Ok(())
     }
 }

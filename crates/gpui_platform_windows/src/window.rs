@@ -192,6 +192,8 @@ struct WindowsWindowState {
     nc_button_pressed: Cell<bool>,
     mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
+    buffer_release: Cell<Option<Task<()>>>,
+    buffer_release_generation: Cell<u64>,
     direct_manipulation: DirectManipulationHandler,
 
     renderer: RefCell<GraphicsRenderer>,
@@ -315,6 +317,8 @@ impl WindowsWindowState {
             nc_button_pressed: Cell::new(false),
             mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
+            buffer_release: Cell::new(None),
+            buffer_release_generation: Cell::new(0),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -547,7 +551,66 @@ impl WindowsWindowState {
     }
 }
 
+const HIDDEN_WINDOW_KEEPS_BUFFERS: Duration = Duration::from_secs(30);
+
 impl WindowsWindowInner {
+    fn cancel_buffer_release(&self) {
+        self.state.buffer_release.take();
+        self.state
+            .buffer_release_generation
+            .set(self.state.buffer_release_generation.get().wrapping_add(1));
+    }
+
+    fn keep_buffers_while(self: &Rc<Self>, visibility: WindowVisibility) {
+        if visibility.is_visible() {
+            self.cancel_buffer_release();
+        } else {
+            let task = self.state.buffer_release.take();
+            let already_armed = task.is_some();
+            self.state.buffer_release.set(task);
+            if !already_armed {
+                self.release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS);
+            }
+        }
+    }
+
+    fn keep_buffers_after_frame(self: &Rc<Self>) {
+        if self.visibility().is_visible() {
+            self.cancel_buffer_release();
+        } else {
+            self.release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS);
+        }
+    }
+
+    fn release_buffers_after(self: &Rc<Self>, delay: Duration) {
+        if self.destroyed.get() || !self.state.renderer.borrow().has_buffers() {
+            return;
+        }
+        let generation = self.state.buffer_release_generation.get().wrapping_add(1);
+        self.state.buffer_release_generation.set(generation);
+        let window = Rc::downgrade(self);
+        let delay = self.resources.executor.background_executor().timer(delay);
+        self.state
+            .buffer_release
+            .set(Some(self.resources.executor.spawn(async move {
+                delay.await;
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                if window.destroyed.get()
+                    || window.state.buffer_release_generation.get() != generation
+                    || window.visibility().is_visible()
+                    || window.resources.draw_coordinator.drawing.get()
+                {
+                    return;
+                }
+                window.state.buffer_release.take();
+                if let Ok(mut renderer) = window.state.renderer.try_borrow_mut() {
+                    renderer.release_buffers();
+                }
+            })));
+    }
+
     pub(crate) fn apply_appearance(&self, appearance: WindowAppearance) {
         if self.state.appearance.replace(appearance) == appearance {
             return;
@@ -1015,6 +1078,7 @@ impl WindowResources {
                 .spawn(async move { window.show_initially() })
                 .detach();
         }
+        this.release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS);
 
         Ok(Box::new(WindowsWindow { inner: this }))
     }
@@ -1220,6 +1284,7 @@ impl Drop for WindowsWindow {
             return;
         }
         self.inner.unregister();
+        self.inner.cancel_buffer_release();
         // Hiding the HWND can report deactivation, visibility changes and a
         // leaving pointer after the GPUI window is gone.
         self.inner.state.callbacks.hovered_status_change.take();
@@ -1702,6 +1767,8 @@ impl PlatformWindow for WindowsWindow {
         if self.state.renderer.borrow().holds_frame() {
             // GPUI may have drawn on its own, so leave the redraw to the next frame at the latest.
             self.state.force_render_pending.set(true);
+        } else {
+            self.inner.keep_buffers_after_frame();
         }
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
@@ -1725,10 +1792,13 @@ impl PlatformWindow for WindowsWindow {
 
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
-        self.state
+        let image = self
+            .state
             .renderer
             .borrow_mut()
-            .render_to_image(scene, self.state.background_appearance.get())
+            .render_to_image(scene, self.state.background_appearance.get());
+        self.inner.keep_buffers_after_frame();
+        image
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
@@ -3011,6 +3081,189 @@ pub(crate) mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    fn hidden_window_reclaims_buffers_with(disable_direct_composition: bool) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{DrawOutcome::Presented, PlatformWindow, Scene, WindowBounds};
+        use std::{mem::ManuallyDrop, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SetWindowPos, ShowWindow,
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_graphics_tests(
+            disable_direct_composition,
+        )?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).context("missing window")?;
+                inner.resources.registry.set_display_on(true);
+                inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.resize.take();
+                let window = ManuallyDrop::new(super::WindowsWindow {
+                    inner: inner.clone(),
+                });
+                let waits = || {
+                    let task = inner.state.buffer_release.take();
+                    let armed = task.is_some();
+                    inner.state.buffer_release.set(task);
+                    armed
+                };
+                let has_buffers = || inner.state.renderer.borrow().has_buffers();
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(32.), px(32.))).scale(1.);
+                let mut scene = Scene::default();
+                scene.insert_primitive(gpui::Quad {
+                    bounds,
+                    content_mask: gpui::ContentMask { bounds },
+                    background: gpui::red().into(),
+                    ..Default::default()
+                });
+                scene.finish();
+                let timer = |ms| cx.background_executor().timer(Duration::from_millis(ms));
+
+                ensure!(waits() && has_buffers(), "hidden window starts armed");
+
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                ensure!(!waits() && has_buffers(), "show cancels timer");
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                ensure!(!waits() && has_buffers());
+
+                inner.resources.registry.set_display_on(false);
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        hwnd,
+                        crate::messages::WM_GPUI_PRESENTABILITY_CHANGED,
+                        Some(super::WPARAM(inner.resources.validation_number)),
+                        None,
+                    );
+                }
+                ensure!(waits() && has_buffers(), "display off arms timer");
+                inner.resources.registry.set_display_on(true);
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        hwnd,
+                        crate::messages::WM_GPUI_PRESENTABILITY_CHANGED,
+                        Some(super::WPARAM(inner.resources.validation_number)),
+                        None,
+                    );
+                }
+                ensure!(!waits() && has_buffers(), "display on cancels timer");
+
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                ensure!(waits() && has_buffers(), "hide arms without immediate free");
+
+                inner.release_buffers_after(Duration::from_millis(40));
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                ensure!(!waits());
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                ensure!(waits());
+                timer(80).await;
+                ensure!(has_buffers(), "cancelled timer fired early");
+
+                inner.release_buffers_after(Duration::from_millis(20));
+                for _ in 0..500 {
+                    if !has_buffers() {
+                        break;
+                    }
+                    timer(10).await;
+                }
+                ensure!(!has_buffers() && !waits(), "buffers were not reclaimed");
+                ensure!(
+                    !inner
+                        .state
+                        .renderer
+                        .borrow()
+                        .shows(&scene, gpui::WindowBackgroundAppearance::Opaque)
+                );
+
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        500,
+                        360,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                }
+                ensure!(!has_buffers(), "resize allocated while hidden");
+
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                ensure!(has_buffers() && waits(), "hidden draw re-arms timer");
+
+                inner.release_buffers_after(Duration::from_millis(20));
+                for _ in 0..500 {
+                    if !has_buffers() {
+                        break;
+                    }
+                    timer(10).await;
+                }
+                ensure!(!has_buffers());
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                ensure!(!waits());
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                ensure!(has_buffers() && !waits());
+
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                }
+                ensure!(waits() && has_buffers(), "minimize arms timer");
+                inner.release_buffers_after(Duration::from_millis(20));
+                for _ in 0..500 {
+                    if !has_buffers() {
+                        break;
+                    }
+                    timer(10).await;
+                }
+                ensure!(!has_buffers(), "minimized buffers were not reclaimed");
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                ensure!(!waits());
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                ensure!(has_buffers() && !waits());
+
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                ensure!(waits());
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd)?;
+                }
+                ensure!(!waits(), "destroy did not cancel buffer release timer");
+                let _ = window;
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_hidden_window_gives_back_its_buffers_with_direct_composition() -> anyhow::Result<()> {
+        hidden_window_reclaims_buffers_with(false)
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_hidden_window_gives_back_its_buffers_without_direct_composition() -> anyhow::Result<()> {
+        hidden_window_reclaims_buffers_with(true)
     }
 
     #[cfg(feature = "d3d11")]

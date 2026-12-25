@@ -257,6 +257,19 @@ impl WindowsPlatform {
         Ok(platform)
     }
 
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn for_graphics_tests(disable_direct_composition: bool) -> Result<Self> {
+        let platform = Self::create(false)?;
+        platform
+            .inner
+            .state
+            .graphics
+            .replace(Some(WindowGraphics::D3D11(GraphicsSession::new(
+                disable_direct_composition,
+            )?)));
+        Ok(platform)
+    }
+
     /// Serializes tests that open windows on threads of the same process.
     ///
     /// Showing and activating a window races with other test windows for the

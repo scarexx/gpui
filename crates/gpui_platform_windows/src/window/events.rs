@@ -32,7 +32,7 @@ use crate::messages::{
 use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, get_window_long, logical_point};
 use crate::window::{
-    CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
+    CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState, is_cloaked,
     is_window_presentable, request_foreground, start_file_drag,
 };
 use gpui::*;
@@ -243,6 +243,7 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_WINDOWPOSCHANGED => self.handle_window_pos_changed(lparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
@@ -301,6 +302,7 @@ impl WindowsWindowInner {
             if let Some(request_frame) = self.state.callbacks.request_frame.take() {
                 self.state.restore_from_minimized.set(Some(request_frame));
             }
+            self.keep_buffers_while(self.visibility());
             return Some(0);
         }
 
@@ -313,6 +315,7 @@ impl WindowsWindowInner {
         // A resize that keeps the top left corner sends no `WM_MOVE`.
         self.update_display(self.hwnd);
         self.handle_size_change();
+        self.keep_buffers_while(self.visibility());
         Some(0)
     }
 
@@ -393,6 +396,7 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        self.cancel_buffer_release();
         if self.state.a11y.provider_returned.replace(false) {
             // SAFETY: WM_DESTROY runs while the HWND is valid. A null provider
             // tells UI Automation to release its raised-event map for this HWND.
@@ -1858,6 +1862,18 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn handle_window_pos_changed(self: &Rc<Self>, lparam: LPARAM) -> Option<isize> {
+        if lparam.0 != 0 {
+            // SAFETY: For `WM_WINDOWPOSCHANGED`, Windows provides a valid `WINDOWPOS` pointer
+            // for the duration of this message.
+            let flags = unsafe { (*(lparam.0 as *const WINDOWPOS)).flags };
+            if flags.contains(SWP_SHOWWINDOW) || flags.contains(SWP_HIDEWINDOW) {
+                self.keep_buffers_while(self.visibility());
+            }
+        }
+        None
+    }
+
     fn handle_window_visibility_changed(
         self: &Rc<Self>,
         handle: HWND,
@@ -1865,8 +1881,18 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
+            self.cancel_buffer_release();
             self.state.renderer.borrow_mut().forget_presented_frame();
             self.draw_window(handle, false);
+            // SAFETY: `IsIconic` only queries this live HWND on its UI thread.
+            if !self.resources.registry.display_on()
+                || unsafe { IsIconic(self.hwnd) }.as_bool()
+                || is_cloaked(self.hwnd)
+            {
+                self.keep_buffers_while(WindowVisibility::Hidden);
+            }
+        } else {
+            self.keep_buffers_while(WindowVisibility::Hidden);
         }
         None
     }
@@ -1879,6 +1905,7 @@ impl WindowsWindowInner {
             return None;
         }
         self.state.renderer.borrow_mut().forget_presented_frame();
+        self.keep_buffers_while(self.visibility());
         self.report_visibility();
         Some(0)
     }
@@ -2031,7 +2058,7 @@ impl WindowsWindowInner {
     }
 
     #[cfg(feature = "d3d11")]
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
+    fn handle_device_lost(self: &Rc<Self>, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
@@ -2044,6 +2071,7 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        self.keep_buffers_while(self.visibility());
         Some(0)
     }
 

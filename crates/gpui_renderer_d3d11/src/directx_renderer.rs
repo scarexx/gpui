@@ -67,8 +67,8 @@ use windows::{
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3,
+                IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -781,6 +781,50 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    pub fn release_buffers(&mut self) {
+        if self.resources.is_none() {
+            return;
+        }
+        self.effects.release_scratch();
+        if let Some(direct_composition) = self.direct_composition.take() {
+            direct_composition.clear();
+        }
+        self.resources.take();
+        self.damage.reset();
+        self.presented = None;
+        if let Some(devices) = &self.devices {
+            // SAFETY: the immediate context is live and each renderer binds its own pipeline
+            // state before drawing on this shared context.
+            unsafe {
+                devices.device_context.ClearState();
+                devices.device_context.Flush();
+            }
+            if let Ok(dxgi_device) = devices.device.cast::<IDXGIDevice3>() {
+                // SAFETY: the DXGI device is a live COM object.
+                unsafe { dxgi_device.Trim() };
+            }
+        }
+    }
+
+    pub fn has_buffers(&self) -> bool {
+        self.resources.is_some()
+    }
+
+    fn ensure_resources(&mut self) -> Result<()> {
+        if self.resources.is_some() {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = DirectXResources::new(devices, self.width, self.height, self.target)
+            .context("Creating DirectX resources")?;
+        let direct_composition = create_direct_composition(devices, &resources, self.target)?;
+        self.resources = Some(resources);
+        self.direct_composition = direct_composition;
+        self.damage.reset();
+        self.presented = None;
+        Ok(())
+    }
+
     /// Renders and presents a scene unless drawing is paused after device recovery.
     pub fn draw(
         &mut self,
@@ -793,6 +837,7 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.ensure_resources()?;
         let mut painted = self
             .presented
             .take()
@@ -835,6 +880,7 @@ impl D3D11Renderer {
     /// Whether the window already shows `scene`, so that presenting it would change nothing.
     pub fn shows(&self, scene: &Scene, background_appearance: WindowBackgroundAppearance) -> bool {
         !self.skip_draws
+            && self.resources.is_some()
             && !self.atlas.has_changes()
             && self
                 .presented
@@ -1093,6 +1139,7 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
+        self.ensure_resources()?;
         // An image is taken once, so it can't lack what comes a moment later.
         let waited = std::mem::replace(&mut self.effects.waits_for_shaders, true);
         let result = self.render(scene, clear_color(background_appearance));
@@ -1316,6 +1363,10 @@ impl D3D11Renderer {
         self.height = height;
         self.damage.reset();
         self.presented = None;
+
+        if self.resources.is_none() {
+            return Ok(());
+        }
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1837,6 +1888,17 @@ impl DirectComposition {
             self.comp_device.Commit()?;
         }
         Ok(())
+    }
+
+    fn clear(&self) {
+        // SAFETY: the composition objects are live COM interfaces on this thread.
+        unsafe {
+            let _ = self
+                .comp_visual
+                .SetContent(None::<&windows::core::IUnknown>);
+            let _ = self.comp_target.SetRoot(None::<&IDCompositionVisual>);
+            let _ = self.comp_device.Commit();
+        }
     }
 }
 
@@ -3038,6 +3100,111 @@ mod tests {
 
         renderer.flush();
         assert_eq!(reference_count(), unmarked);
+        Ok(())
+    }
+
+    #[test]
+    fn release_buffers_frees_targets_keeps_atlas_and_redraws_cleanly() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let tile = renderer.sprite_atlas().get_or_insert_with(
+            gpui::AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(7),
+                frame_index: 0,
+            }),
+            &mut || {
+                Ok(Some((
+                    gpui::size(DevicePixels(4), DevicePixels(4)),
+                    std::borrow::Cow::Owned(vec![0xff; 4 * 4 * 4]),
+                )))
+            },
+        )?;
+        let tile = tile.expect("atlas tile");
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        let bounds = scaled_bounds(8.0, 8.0, 16.0, 16.0);
+        scene.insert_primitive(PolychromeSprite {
+            order: 1,
+            pad: 0,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            corner_curve: Default::default(),
+            tile,
+        });
+        scene.finish();
+
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        let before = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(renderer.has_buffers());
+
+        renderer.release_buffers();
+        assert!(!renderer.has_buffers());
+        assert!(renderer.resources.is_none());
+        assert!(renderer.direct_composition.is_none());
+        assert!(renderer.presented.is_none());
+        assert!(!renderer.shows(&scene, WindowBackgroundAppearance::Opaque));
+        assert!(renderer.atlas.get_texture_view(tile.texture_id).is_some());
+
+        renderer.release_buffers();
+        assert!(!renderer.has_buffers());
+
+        renderer.ensure_resources()?;
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        let after = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(renderer.has_buffers());
+        assert!(after == before);
+        Ok(())
+    }
+
+    #[test]
+    fn resize_while_buffers_are_released_defers_allocation_until_draw() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        renderer.release_buffers();
+        assert!(!renderer.has_buffers());
+
+        renderer.try_resize(Size {
+            width: DevicePixels(128),
+            height: DevicePixels(96),
+        })?;
+        assert!(!renderer.has_buffers());
+        assert_eq!((renderer.width, renderer.height), (128, 96));
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 128.0, 96.0, gpui::green()));
+        scene.finish();
+
+        renderer.ensure_resources()?;
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(renderer.has_buffers());
+        assert_eq!(
+            image.size(),
+            gpui::size(DevicePixels(128), DevicePixels(96))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recover_while_buffers_are_released_recreates_at_latest_size() -> Result<()> {
+        let session = crate::D3D11Session::new(true)?;
+        let mut renderer = test_renderer(64, 64)?;
+        renderer.release_buffers();
+        renderer.try_resize(Size {
+            width: DevicePixels(80),
+            height: DevicePixels(48),
+        })?;
+        assert!(!renderer.has_buffers());
+
+        session.recover_renderer(&mut renderer);
+        assert!(renderer.has_buffers());
+        assert_eq!((renderer.width, renderer.height), (80, 48));
+
+        renderer.mark_drawable();
+        let scene = Scene::default();
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
         Ok(())
     }
 }

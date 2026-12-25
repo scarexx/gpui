@@ -163,6 +163,24 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn release_buffers(&mut self) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.release_buffers(),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
+    pub(crate) fn has_buffers(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.has_buffers(),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn render_to_image(
         &mut self,
