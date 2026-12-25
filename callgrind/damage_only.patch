@@ -1,0 +1,1423 @@
+diff --git a/crates/gpui/src/scene/damage.rs b/crates/gpui/src/scene/damage.rs
+index 28c9c3ba1..053d77251 100644
+--- a/crates/gpui/src/scene/damage.rs
++++ b/crates/gpui/src/scene/damage.rs
+@@ -10,7 +10,8 @@ use super::painted_frame::has_outside_content;
+ use crate::{
+     AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, Hsla, MonochromeSprite,
+     PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow,
+-    SubpixelSprite, TransformationMatrix, Underline, effect::EffectImages, point,
++    SpriteAnimationId, SubpixelSprite, TransformationMatrix, Underline, effect::EffectImages,
++    point,
+ };
+ 
+ /// A rectangle of the render target, in whole device pixels.
+@@ -28,19 +29,20 @@ pub struct DamageRegion {
+ 
+ impl DamageRegion {
+     /// The pixels a primitive can touch, with a pixel to spare for antialiased edges.
++    #[inline]
+     fn painted(bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) -> Self {
+-        let edges = |bounds: &Bounds<ScaledPixels>| {
+-            let Bounds { origin, size } = bounds;
+-            let [left, top] = [origin.x.0, origin.y.0];
+-            [left, top, left + size.width.0, top + size.height.0]
+-        };
+-        let [mut left, mut top, mut right, mut bottom] = edges(bounds);
+-        let clip = edges(&mask.bounds);
+-        // Most primitives aren't clipped.
+-        let is_whole = left >= clip[0]
+-            && top >= clip[1]
+-            && right <= clip[2]
+-            && bottom <= clip[3]
++        let mut left = bounds.origin.x.0;
++        let mut top = bounds.origin.y.0;
++        let mut right = left + bounds.size.width.0;
++        let mut bottom = top + bounds.size.height.0;
++        let clip_left = mask.bounds.origin.x.0;
++        let clip_top = mask.bounds.origin.y.0;
++        let clip_right = clip_left + mask.bounds.size.width.0;
++        let clip_bottom = clip_top + mask.bounds.size.height.0;
++        let is_whole = left >= clip_left
++            && top >= clip_top
++            && right <= clip_right
++            && bottom <= clip_bottom
+             && bounds.size.width.0 > 0.0
+             && bounds.size.height.0 > 0.0;
+         if !is_whole {
+@@ -48,7 +50,10 @@ impl DamageRegion {
+             if clipped.is_empty() {
+                 return Self::default();
+             }
+-            [left, top, right, bottom] = edges(&clipped);
++            left = clipped.origin.x.0;
++            top = clipped.origin.y.0;
++            right = left + clipped.size.width.0;
++            bottom = top + clipped.size.height.0;
+         }
+         Self {
+             left: floor(left).saturating_sub(1),
+@@ -59,10 +64,30 @@ impl DamageRegion {
+     }
+ 
+     /// Whether the region covers no pixels.
++    #[inline(always)]
+     pub fn is_empty(&self) -> bool {
+         self.left >= self.right || self.top >= self.bottom
+     }
+ 
++    #[inline(always)]
++    fn contains(self, other: Self) -> bool {
++        self.left <= other.left
++            && self.top <= other.top
++            && self.right >= other.right
++            && self.bottom >= other.bottom
++    }
++
++    #[inline(always)]
++    fn union_non_empty(self, other: Self) -> Self {
++        Self {
++            left: self.left.min(other.left),
++            top: self.top.min(other.top),
++            right: self.right.max(other.right),
++            bottom: self.bottom.max(other.bottom),
++        }
++    }
++
++    #[inline(always)]
+     fn union(self, other: Self) -> Self {
+         if self.is_empty() {
+             return other;
+@@ -70,15 +95,11 @@ impl DamageRegion {
+         if other.is_empty() {
+             return self;
+         }
+-        Self {
+-            left: self.left.min(other.left),
+-            top: self.top.min(other.top),
+-            right: self.right.max(other.right),
+-            bottom: self.bottom.max(other.bottom),
+-        }
++        self.union_non_empty(other)
+     }
+ 
+     /// The pixels in both regions, which is an empty region if there are none.
++    #[inline(always)]
+     pub fn intersect(self, other: Self) -> Self {
+         Self {
+             left: self.left.max(other.left),
+@@ -89,6 +110,7 @@ impl DamageRegion {
+     }
+ 
+     /// How many pixels a region covers that isn't empty and was clipped to the target.
++    #[inline(always)]
+     pub fn area(self) -> i64 {
+         (i64::from(self.right) - i64::from(self.left))
+             * (i64::from(self.bottom) - i64::from(self.top))
+@@ -96,12 +118,14 @@ impl DamageRegion {
+ }
+ 
+ /// Like `value.floor() as i32`, without a call into the math library.
++#[inline(always)]
+ fn floor(value: f32) -> i32 {
+     let whole = value as i32;
+     whole.saturating_sub(i32::from(whole as f32 > value))
+ }
+ 
+ /// Like `value.ceil() as i32`, without a call into the math library.
++#[inline(always)]
+ fn ceil(value: f32) -> i32 {
+     let whole = value as i32;
+     whole.saturating_add(i32::from((whole as f32) < value))
+@@ -125,6 +149,7 @@ pub struct Damage {
+     /// The smallest rectangle that covers everything to redraw.
+     pub bounds: DamageRegion,
+     regions: [DamageRegion; MAX_DAMAGE_REGIONS],
++    areas: [i64; MAX_DAMAGE_REGIONS],
+     /// Zero means to use `bounds` alone.
+     count: usize,
+     /// How often no slot was free. The more often, the more pixels a change may add to a region,
+@@ -137,50 +162,75 @@ impl Damage {
+         if region.is_empty() {
+             return;
+         }
+-        // A shortcut for the first turn of the loop below.
+-        if self.count > 0 && self.regions[0].intersect(region) == region {
++        if self.count == 0 {
++            self.bounds = region;
++            self.regions[0] = region;
++            self.areas[0] = region.area();
++            self.count = 1;
+             return;
+         }
+-        self.bounds = self.bounds.union(region);
++        if self.regions[0].contains(region) {
++            return;
++        }
++        self.bounds = self.bounds.union_non_empty(region);
++        let region_area = region.area();
++        let tolerance = region_area * (1 + self.overflows);
+         for index in 0..self.count {
+             let prior = self.regions[index];
+-            let joined = prior.union(region);
+-            if joined.area() <= prior.area() + region.area() * (1 + self.overflows) {
++            let prior_area = self.areas[index];
++            let joined = prior.union_non_empty(region);
++            let joined_area = joined.area();
++            if joined_area <= prior_area + tolerance {
+                 self.regions[index] = joined;
+-                // The next change is often next to this one.
+-                self.regions.swap(0, index);
++                self.areas[index] = joined_area;
++                if index != 0 {
++                    self.regions.swap(0, index);
++                    self.areas.swap(0, index);
++                }
+                 return;
+             }
+         }
+-        if let Some(next) = self.regions.get_mut(self.count) {
+-            *next = region;
++        if self.count < MAX_DAMAGE_REGIONS {
++            self.regions[self.count] = region;
++            self.areas[self.count] = region_area;
+             self.count += 1;
+             return;
+         }
+         self.overflows += 1;
+-        self.join_closest(region);
++        self.join_closest(region, region_area);
+         self.join_dense();
+     }
+ 
+     /// Joins the regions if there were too many of them and they fill at least half of `bounds`.
+     /// Drawing it whole then costs less than drawing them one after another.
+     fn join_dense(&mut self) {
+-        let area = self.regions().iter().map(|r| r.area()).sum::<i64>();
++        let area = if self.count == 0 {
++            self.bounds.area()
++        } else {
++            self.areas[..self.count].iter().sum::<i64>()
++        };
+         if self.overflows > 0 && area >= self.bounds.area() / 2 {
+             self.regions[0] = self.bounds;
++            self.areas[0] = self.bounds.area();
+             self.count = 1;
+         }
+     }
+ 
+     /// Adds a region when every slot is taken, by joining the two regions, the new one
+     /// included, whose joined rectangle covers the fewest pixels outside of them.
+-    fn join_closest(&mut self, region: DamageRegion) {
++    fn join_closest(&mut self, region: DamageRegion, region_area: i64) {
+         let mut least = i64::MAX;
+         let mut closest = (0, MAX_DAMAGE_REGIONS);
+-        for (index, first) in self.regions.iter().enumerate() {
++        for index in 0..MAX_DAMAGE_REGIONS {
++            let first = self.regions[index];
++            let first_area = self.areas[index];
+             for other in index + 1..=MAX_DAMAGE_REGIONS {
+-                let second = *self.regions.get(other).unwrap_or(&region);
+-                let extra = first.union(second).area() - first.area() - second.area();
++                let (second, second_area) = if other < MAX_DAMAGE_REGIONS {
++                    (self.regions[other], self.areas[other])
++                } else {
++                    (region, region_area)
++                };
++                let extra = first.union_non_empty(second).area() - first_area - second_area;
+                 if extra < least {
+                     least = extra;
+                     closest = (index, other);
+@@ -188,11 +238,15 @@ impl Damage {
+             }
+         }
+         let (index, other) = closest;
+-        let second = match self.regions.get_mut(other) {
+-            Some(slot) => std::mem::replace(slot, region),
+-            None => region,
++        let second = if other < MAX_DAMAGE_REGIONS {
++            self.areas[other] = region_area;
++            std::mem::replace(&mut self.regions[other], region)
++        } else {
++            region
+         };
+-        self.regions[index] = self.regions[index].union(second);
++        let joined = self.regions[index].union_non_empty(second);
++        self.regions[index] = joined;
++        self.areas[index] = joined.area();
+     }
+ 
+     fn regions(&self) -> &[DamageRegion] {
+@@ -244,13 +298,6 @@ pub struct FrameTarget {
+     pub clear_color: [f32; 4],
+ }
+ 
+-/// A primitive as it was painted, identified by everything but its draw order.
+-#[derive(Clone, Copy, Debug)]
+-struct Painted {
+-    key: u64,
+-    region: DamageRegion,
+-}
+-
+ /// Finds the part of the render target that differs from what it already holds.
+ ///
+ /// Meant for renderers that draw on the processor. With a GPU, finding the changes takes more
+@@ -258,7 +305,12 @@ struct Painted {
+ #[derive(Default)]
+ pub struct FrameDamage {
+     target: Option<FrameTarget>,
+-    painted: Vec<Painted>,
++    keys: Vec<u64>,
++    regions: Vec<DamageRegion>,
++    next_keys: Vec<u64>,
++    next_regions: Vec<DamageRegion>,
++    batches: Vec<PrimitiveBatch>,
++    scratch: MatchScratch,
+     effect_images: EffectImages,
+     /// What changed in each of the latest frames, one per buffer of the swap chain.
+     /// The buffer about to be drawn into was last drawn that many frames ago.
+@@ -269,7 +321,12 @@ impl FrameDamage {
+     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
+     pub fn reset(&mut self) {
+         self.target = None;
+-        self.painted = Vec::new();
++        self.keys = Vec::new();
++        self.regions = Vec::new();
++        self.next_keys = Vec::new();
++        self.next_regions = Vec::new();
++        self.batches = Vec::new();
++        self.scratch = MatchScratch::default();
+         self.effect_images = EffectImages::default();
+     }
+ 
+@@ -295,15 +352,20 @@ impl FrameDamage {
+             bottom: target.height as i32,
+         };
+         let has_outside_content = has_outside_content(scene);
+-        let batches = if has_outside_content {
+-            Vec::new()
+-        } else {
+-            scene.batches().collect::<Vec<_>>()
+-        };
+-        let mut painted = painted_in_order(scene, &batches);
+-        let measure = regions_in_order(scene, &batches);
++        self.batches.clear();
++        if !has_outside_content {
++            self.batches.extend(scene.batches());
++        }
++        painted_in_order(scene, &self.batches, &mut self.next_keys);
++        let measure = regions_in_order(scene, &self.batches);
+         if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
+-            measure_primitives(&self.painted, &mut painted, measure);
++            measure_primitives(
++                &self.keys,
++                &self.regions,
++                &self.next_keys,
++                &mut self.next_regions,
++                measure,
++            );
+             self.target = (!has_outside_content).then_some(target);
+             self.recent.clear();
+             self.recent.resize(
+@@ -318,11 +380,25 @@ impl FrameDamage {
+             match atlas {
+                 AtlasChanges::Tiles(_) => {
+                     let mut add = |region: DamageRegion| changed.add(region.intersect(whole));
+-                    changed_primitives(&self.painted, &mut painted, measure, &mut add);
++                    changed_primitives(
++                        &self.keys,
++                        &self.regions,
++                        &self.next_keys,
++                        &mut self.next_regions,
++                        &mut self.scratch,
++                        measure,
++                        &mut add,
++                    );
+                     repainted_tiles(scene, atlas, add);
+                 }
+                 AtlasChanges::Everything => {
+-                    measure_primitives(&self.painted, &mut painted, measure);
++                    measure_primitives(
++                        &self.keys,
++                        &self.regions,
++                        &self.next_keys,
++                        &mut self.next_regions,
++                        measure,
++                    );
+                     changed.add(whole);
+                 }
+             }
+@@ -332,8 +408,8 @@ impl FrameDamage {
+                 self.recent.pop_front();
+             }
+         }
+-        self.painted = painted;
+-        // Until here the last ones were kept, so that a new image could not have the address of one of them.
++        std::mem::swap(&mut self.keys, &mut self.next_keys);
++        std::mem::swap(&mut self.regions, &mut self.next_regions);
+         self.effect_images.keep(scene);
+         let mut redraw = Damage::default();
+         for frame in &self.recent {
+@@ -345,81 +421,59 @@ impl FrameDamage {
+     }
+ }
+ 
+-/// Identifies the primitives of `batches`, whose regions are still empty.
+-fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch]) -> Vec<Painted> {
+-    let mut painted = Vec::with_capacity(scene.len());
+-    let unmeasured = |key| Painted {
+-        key,
+-        region: DamageRegion::default(),
+-    };
++fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch], keys: &mut Vec<u64>) {
++    keys.clear();
++    keys.reserve(scene.len());
+     for batch in batches {
+         match batch {
+             PrimitiveBatch::Shadows(range) => {
+-                let shadows = scene.shadows[range.clone()].iter();
+-                painted.extend(shadows.map(|shadow| {
+-                    unmeasured(key(
+-                        0,
+-                        &Shadow {
+-                            order: 0,
+-                            ..*shadow
+-                        },
+-                    ))
+-                }));
++                keys.extend(scene.shadows[range.clone()].iter().map(shadow_key));
+             }
+             PrimitiveBatch::Quads(range) => {
+-                let quads = scene.quads[range.clone()].iter();
+-                painted.extend(quads.map(|quad| unmeasured(quad_key(quad))));
++                keys.extend(scene.quads[range.clone()].iter().map(quad_key));
+             }
+             PrimitiveBatch::Paths(range) => {
+-                // При общей геометрии у каждой отрисовки свои цвет, маска и правило заливки.
+-                let paths = scene.paths[range.clone()].iter();
+-                painted.extend(
+-                    paths.map(|path| unmeasured(key(2, &(&path.paint, path.tiles.geometry_key())))),
++                keys.extend(
++                    scene.paths[range.clone()]
++                        .iter()
++                        .map(|path| key(2, &(&path.paint, path.tiles.geometry_key()))),
+                 );
+             }
+             PrimitiveBatch::Underlines(range) => {
+-                let underlines = scene.underlines[range.clone()].iter();
+-                painted.extend(underlines.map(|underline| {
+-                    unmeasured(key(
+-                        3,
+-                        &Underline {
+-                            order: 0,
+-                            ..*underline
+-                        },
+-                    ))
+-                }));
++                keys.extend(scene.underlines[range.clone()].iter().map(underline_key));
+             }
+             PrimitiveBatch::MonochromeSprites { range, .. } => {
+-                let sprites = scene.monochrome_sprites[range.clone()].iter();
+-                painted.extend(sprites.map(|sprite| unmeasured(monochrome_sprite_key(sprite))));
++                keys.extend(
++                    scene.monochrome_sprites[range.clone()]
++                        .iter()
++                        .map(monochrome_sprite_key),
++                );
+             }
+             PrimitiveBatch::SubpixelSprites { range, .. } => {
+-                let sprites = scene.subpixel_sprites[range.clone()].iter();
+-                painted.extend(sprites.map(|sprite| unmeasured(subpixel_sprite_key(sprite))));
++                keys.extend(
++                    scene.subpixel_sprites[range.clone()]
++                        .iter()
++                        .map(subpixel_sprite_key),
++                );
+             }
+             PrimitiveBatch::PolychromeSprites { range, .. } => {
+-                let sprites = scene.polychrome_sprites[range.clone()].iter();
+-                painted.extend(sprites.map(|sprite| {
+-                    unmeasured(key(
+-                        6,
+-                        &PolychromeSprite {
+-                            order: 0,
+-                            ..*sprite
+-                        },
+-                    ))
+-                }));
++                keys.extend(
++                    scene.polychrome_sprites[range.clone()]
++                        .iter()
++                        .map(polychrome_sprite_key),
++                );
+             }
+             PrimitiveBatch::Customs(range) => {
+-                let effects = scene.customs[range.clone()]
+-                    .iter()
+-                    .filter_map(PaintCustom::effect);
+-                painted.extend(effects.map(|placed| unmeasured(key(7, &placed.content_key()))));
++                keys.extend(
++                    scene.customs[range.clone()]
++                        .iter()
++                        .filter_map(PaintCustom::effect)
++                        .map(|placed| key(7, &placed.content_key())),
++                );
+             }
+-            // Their content can change while the scene stays the same.
+             PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
+         }
+     }
+-    painted
+ }
+ 
+ /// Measures primitives by their index in the drawing order, which has to grow with every call.
+@@ -500,12 +554,125 @@ fn primitive_region(scene: &Scene, batch: &PrimitiveBatch, offset: usize) -> Dam
+     }
+ }
+ 
++#[inline]
+ fn sprite_region(
+     bounds: &Bounds<ScaledPixels>,
+     mask: &ContentMask<ScaledPixels>,
+     transformation: &TransformationMatrix,
+ ) -> DamageRegion {
+-    DamageRegion::painted(&transformation.transform_bounds(*bounds), mask)
++    if transformation.is_unit() {
++        DamageRegion::painted(bounds, mask)
++    } else {
++        DamageRegion::painted(&transformation.transform_bounds(*bounds), mask)
++    }
++}
++
++#[inline(always)]
++fn is_unit_exact(transformation: &TransformationMatrix) -> bool {
++    const ONE: u32 = 1.0f32.to_bits();
++    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
++    let [x, y] = transformation.translation;
++    ((xx.to_bits() ^ ONE)
++        | xy.to_bits()
++        | yx.to_bits()
++        | (yy.to_bits() ^ ONE)
++        | x.to_bits()
++        | y.to_bits())
++        == 0
++}
++
++fn shadow_key(shadow: &Shadow) -> u64 {
++    let Shadow {
++        order: _,
++        blur_radius,
++        bounds,
++        corner_radii,
++        content_mask,
++        color,
++        shape_bounds,
++        shape_corner_radii,
++        inset,
++        corner_curve,
++        pad,
++    } = shadow;
++    Key::new(0)
++        .fields([
++            blur_radius.0.to_bits(),
++            inset.as_bool() as u32,
++            *corner_curve as u32,
++            u32::from(*pad),
++        ])
++        .bounds(bounds)
++        .bounds(&content_mask.bounds)
++        .bounds(shape_bounds)
++        .color(color)
++        .floats([
++            corner_radii.top_left.0,
++            corner_radii.top_right.0,
++            corner_radii.bottom_right.0,
++            corner_radii.bottom_left.0,
++        ])
++        .floats([
++            shape_corner_radii.top_left.0,
++            shape_corner_radii.top_right.0,
++            shape_corner_radii.bottom_right.0,
++            shape_corner_radii.bottom_left.0,
++        ])
++        .0
++}
++
++fn underline_key(underline: &Underline) -> u64 {
++    let Underline {
++        order: _,
++        wave_thickness,
++        bounds,
++        content_mask,
++        color,
++        thickness,
++        wavy,
++    } = underline;
++    Key::new(3)
++        .fields([
++            wave_thickness.0.to_bits(),
++            thickness.0.to_bits(),
++            wavy.as_bool() as u32,
++            0,
++        ])
++        .bounds(bounds)
++        .bounds(&content_mask.bounds)
++        .color(color)
++        .0
++}
++
++fn polychrome_sprite_key(sprite: &PolychromeSprite) -> u64 {
++    let PolychromeSprite {
++        order: _,
++        corner_curve,
++        pad,
++        tile,
++        grayscale,
++        opacity,
++        bounds,
++        content_mask,
++        corner_radii,
++    } = sprite;
++    Key::new(6)
++        .fields([
++            *corner_curve as u32,
++            u32::from(*pad),
++            grayscale.as_bool() as u32,
++            opacity.to_bits(),
++        ])
++        .tile(tile)
++        .bounds(bounds)
++        .bounds(&content_mask.bounds)
++        .floats([
++            corner_radii.top_left.0,
++            corner_radii.top_right.0,
++            corner_radii.bottom_right.0,
++            corner_radii.bottom_left.0,
++        ])
++        .0
+ }
+ 
+ fn key(seed: u64, primitive: &impl Hash) -> u64 {
+@@ -568,7 +735,15 @@ fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
+         color,
+         transformation,
+     } = sprite;
+-    Key::new(4)
++    if animation.0 == SpriteAnimationId::NONE.0 && is_unit_exact(transformation) {
++        return Key::new(4)
++            .tile(tile)
++            .bounds(bounds)
++            .bounds(&content_mask.bounds)
++            .color(color)
++            .0;
++    }
++    Key::new(8)
+         .tile(tile)
+         .bounds(bounds)
+         .bounds(&content_mask.bounds)
+@@ -587,7 +762,15 @@ fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
+         color,
+         transformation,
+     } = sprite;
+-    Key::new(5)
++    if *pad == 0 && is_unit_exact(transformation) {
++        return Key::new(5)
++            .tile(tile)
++            .bounds(bounds)
++            .bounds(&content_mask.bounds)
++            .color(color)
++            .0;
++    }
++    Key::new(9)
+         .tile(tile)
+         .bounds(bounds)
+         .bounds(&content_mask.bounds)
+@@ -666,74 +849,128 @@ impl Key {
+     }
+ }
+ 
+-/// Fills in the regions of `after` without comparing it with all of `before`.
++#[derive(Default)]
++struct MatchScratch {
++    slots: Vec<u64>,
++    epoch: u32,
++    next: Vec<u32>,
++    pairs: Vec<(usize, usize)>,
++    tails: Vec<usize>,
++    previous: Vec<usize>,
++}
++
++const SLOT_PAIRED: u32 = 1 << 31;
++const SLOT_HAS_NEXT: u32 = 1 << 30;
++const SLOT_INDEX_MASK: u32 = SLOT_HAS_NEXT - 1;
++const NEXT_HAS_MORE: u32 = 1 << 31;
++
++#[inline(always)]
++fn slot_index(slots: &[u64], mask: usize, epoch: u32, keys: &[u64], key: u64) -> usize {
++    debug_assert!(slots.len() > mask && (mask + 1).is_power_of_two());
++    let mut slot = key as usize & mask;
++    loop {
++        let entry = slots[slot];
++        if (entry >> 32) as u32 != epoch {
++            return slot;
++        }
++        let idx = (entry as u32 & SLOT_INDEX_MASK) as usize;
++        if keys[idx] == key {
++            return slot;
++        }
++        slot = (slot + 1) & mask;
++    }
++}
++
++#[inline]
+ fn measure_primitives(
+-    before: &[Painted],
+-    after: &mut [Painted],
++    before_keys: &[u64],
++    before_regions: &[DamageRegion],
++    after_keys: &[u64],
++    after_regions: &mut Vec<DamageRegion>,
+     mut measure: impl FnMut(usize) -> DamageRegion,
+ ) {
+-    for (index, item) in after.iter_mut().enumerate() {
+-        item.region = match before.get(index) {
+-            Some(last) if last.key == item.key => last.region,
+-            _ => measure(index),
+-        };
+-    }
++    after_regions.clear();
++    after_regions.extend(after_keys.iter().enumerate().map(|(index, &key)| {
++        if before_keys.get(index) == Some(&key) {
++            before_regions[index]
++        } else {
++            measure(index)
++        }
++    }));
+ }
+ 
+-/// Covers every primitive that was added, removed or moved in the drawing order, and fills in the
+-/// regions of `after`. Only what is new there gets measured.
+-///
+-/// Outside these regions, both frames paint the same primitives in the same order.
+ fn changed_primitives(
+-    before: &[Painted],
+-    after: &mut [Painted],
++    before_keys: &[u64],
++    before_regions: &[DamageRegion],
++    after_keys: &[u64],
++    after_regions: &mut Vec<DamageRegion>,
++    scratch: &mut MatchScratch,
+     mut measure: impl FnMut(usize) -> DamageRegion,
+     mut add: impl FnMut(DamageRegion),
+ ) {
+-    let mut prefix = 0;
+-    for (old, new) in before.iter().zip(after.iter_mut()) {
+-        if old.key != new.key {
+-            break;
+-        }
+-        new.region = old.region;
+-        prefix += 1;
+-    }
+-    let (before, after) = (&before[prefix..], &mut after[prefix..]);
+-    let mut suffix = 0;
+-    for (old, new) in before.iter().rev().zip(after.iter_mut().rev()) {
+-        if old.key != new.key {
+-            break;
+-        }
+-        new.region = old.region;
+-        suffix += 1;
+-    }
+-    let before = &before[..before.len() - suffix];
+-    let end = after.len() - suffix;
+-    let after = &mut after[..end];
+-
+-    // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
+-    let mut pairs =
+-        if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
+-            Vec::new()
++    let prefix = before_keys
++        .iter()
++        .zip(after_keys.iter())
++        .take_while(|(old, new)| old == new)
++        .count();
++    let before_tail = &before_keys[prefix..];
++    let after_tail = &after_keys[prefix..];
++    let suffix = before_tail
++        .iter()
++        .rev()
++        .zip(after_tail.iter().rev())
++        .take_while(|(old, new)| old == new)
++        .count();
++    let before_mid_len = before_tail.len() - suffix;
++    let after_mid_len = after_tail.len() - suffix;
++    let before_mid = &before_tail[..before_mid_len];
++    let after_mid = &after_tail[..after_mid_len];
++    let before_mid_regions = &before_regions[prefix..prefix + before_mid_len];
++
++    after_regions.clear();
++    after_regions.reserve(after_keys.len());
++    after_regions.extend_from_slice(&before_regions[..prefix]);
++
++    if before_mid.is_empty() || after_mid.is_empty() || (before_mid_len == 1 && after_mid_len == 1)
++    {
++        for &region in before_mid_regions {
++            add(region);
++        }
++        after_regions.extend((0..after_mid_len).map(|index| {
++            let region = measure(prefix + index);
++            add(region);
++            region
++        }));
++    } else {
++        matches(before_mid, after_mid, scratch);
++        let kept = if scratch.pairs.is_sorted_by_key(|&(old, _)| old) {
++            scratch.pairs.as_slice()
+         } else {
+-            matches(before, after)
++            longest_increasing(
++                &mut scratch.pairs,
++                &mut scratch.tails,
++                &mut scratch.previous,
++            )
+         };
+-    let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
+-        pairs.as_slice()
+-    } else {
+-        longest_increasing(&mut pairs)
+-    };
+-    for &(old, new) in kept {
+-        after[new].region = before[old].region;
+-    }
+-    for index in gaps(before.len(), kept.iter().map(|pair| pair.0)) {
+-        add(before[index].region);
+-    }
+-    for index in gaps(after.len(), kept.iter().map(|pair| pair.1)) {
+-        let region = measure(prefix + index);
+-        after[index].region = region;
+-        add(region);
++        for index in gaps(before_mid_len, kept.iter().map(|pair| pair.0)) {
++            add(before_mid_regions[index]);
++        }
++        let mut kept_iter = kept.iter().copied();
++        let mut next_kept = kept_iter.next();
++        after_regions.extend((0..after_mid_len).map(|index| match next_kept {
++            Some((old, new)) if new == index => {
++                next_kept = kept_iter.next();
++                before_mid_regions[old]
++            }
++            _ => {
++                let region = measure(prefix + index);
++                add(region);
++                region
++            }
++        }));
+     }
++
++    after_regions.extend_from_slice(&before_regions[before_regions.len() - suffix..]);
+ }
+ 
+ /// The indices below `count` that aren't in `kept`, which grows.
+@@ -746,96 +983,95 @@ fn gaps(count: usize, kept: impl Iterator<Item = usize>) -> impl Iterator<Item =
+     })
+ }
+ 
+-/// Pairs equal primitives by their indices, ordered by the index in `after`.
+-fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
+-    // Одинаковые ключи сопоставляем в порядке рисования. Обход с конца
+-    // оставляет в таблице первое вхождение, остальные образуют цепочку.
+-    let mut first = KeyTable::new(before);
+-    let mut next = Vec::new();
+-    for (index, item) in before.iter().enumerate().rev() {
+-        let slot = first.slot(item.key);
+-        let later = std::mem::replace(&mut first.slots[slot], index as u32);
+-        if later != KeyTable::FREE {
+-            // Ссылки нужны только для повторов. Все следующие индексы меньше.
+-            if next.is_empty() {
+-                next.resize(index + 1, KeyTable::FREE);
+-            }
+-            next[index] = later;
+-        }
+-    }
+-
+-    let mut pairs = Vec::with_capacity(before.len().min(after.len()));
+-    for (new_index, item) in after.iter().enumerate() {
+-        let slot = first.slot(item.key);
+-        let old_index = first.slots[slot];
+-        if old_index & KeyTable::PAIRED == 0 {
+-            pairs.push((old_index as usize, new_index));
+-            first.slots[slot] = match next.get(old_index as usize) {
+-                Some(&later) if later != KeyTable::FREE => later,
+-                _ => old_index | KeyTable::PAIRED,
++fn matches(before: &[u64], after: &[u64], scratch: &mut MatchScratch) {
++    debug_assert!(before.len() < (1 << 30));
++    let capacity = (before.len() * 2).next_power_of_two();
++    if scratch.slots.len() < capacity {
++        scratch.slots.resize(capacity, 0);
++    }
++    scratch.epoch = scratch.epoch.wrapping_add(1);
++    if scratch.epoch == 0 {
++        scratch.epoch = 1;
++        scratch.slots.fill(0);
++    }
++    let epoch = scratch.epoch;
++    let epoch_bits = u64::from(epoch) << 32;
++    let mask = capacity - 1;
++    let slots = &mut scratch.slots[..capacity];
++
++    for (index, &key) in before.iter().enumerate().rev() {
++        let slot = slot_index(slots, mask, epoch, before, key);
++        let entry = slots[slot];
++        if (entry >> 32) as u32 != epoch {
++            slots[slot] = epoch_bits | (index as u64);
++        } else {
++            let prev = entry as u32;
++            let prev_index = prev & SLOT_INDEX_MASK;
++            let prev_has_next = if prev & SLOT_HAS_NEXT != 0 {
++                NEXT_HAS_MORE
++            } else {
++                0
+             };
+-        }
+-    }
+-    pairs
+-}
+-
+-/// Finds the first of the equal primitives that has no pair yet.
+-///
+-/// Keys are hashes already, so their lowest bits choose a slot. If another key has it, the next
+-/// slot is tried. At least half of the slots stay free.
+-struct KeyTable<'a> {
+-    items: &'a [Painted],
+-    /// Indices of `items`.
+-    slots: Vec<u32>,
+-}
+-
+-impl<'a> KeyTable<'a> {
+-    /// Set in the slot of a key whose primitives all have a pair.
+-    const PAIRED: u32 = 1 << 31;
+-    const FREE: u32 = u32::MAX;
+-
+-    fn new(items: &'a [Painted]) -> Self {
+-        Self {
+-            items,
+-            slots: vec![Self::FREE; (items.len() * 2).next_power_of_two()],
++            if scratch.next.len() <= index {
++                scratch.next.resize(index + 1, 0);
++            }
++            scratch.next[index] = prev_index | prev_has_next;
++            slots[slot] = epoch_bits | u64::from(SLOT_HAS_NEXT) | (index as u64);
+         }
+     }
+ 
+-    /// The slot with `key`, or the free one where it belongs.
+-    fn slot(&self, key: u64) -> usize {
+-        let mask = self.slots.len() - 1;
+-        let mut slot = key as usize & mask;
+-        while let Some(item) = self.items.get((self.slots[slot] & !Self::PAIRED) as usize)
+-            && item.key != key
+-        {
+-            slot = (slot + 1) & mask;
++    scratch.pairs.clear();
++    scratch.pairs.reserve(before.len().min(after.len()));
++    for (new_index, &key) in after.iter().enumerate() {
++        let slot = slot_index(slots, mask, epoch, before, key);
++        let entry = slots[slot];
++        if (entry >> 32) as u32 == epoch {
++            let low = entry as u32;
++            if low & SLOT_PAIRED == 0 {
++                let old_index = (low & SLOT_INDEX_MASK) as usize;
++                scratch.pairs.push((old_index, new_index));
++                if low & SLOT_HAS_NEXT != 0 {
++                    let link = scratch.next[old_index];
++                    let next_idx = link & !NEXT_HAS_MORE;
++                    let next_has_next = if link & NEXT_HAS_MORE != 0 {
++                        SLOT_HAS_NEXT
++                    } else {
++                        0
++                    };
++                    slots[slot] = epoch_bits | u64::from(next_has_next) | u64::from(next_idx);
++                } else {
++                    slots[slot] = epoch_bits | u64::from(SLOT_PAIRED) | (old_index as u64);
++                }
++            }
+         }
+-        slot
+     }
+ }
+ 
+-/// The longest subsequence of `pairs` whose first indices increase.
+-fn longest_increasing(pairs: &mut [(usize, usize)]) -> &[(usize, usize)] {
+-    // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
+-    let mut tails: Vec<usize> = Vec::with_capacity(pairs.len());
+-    let mut previous = Vec::with_capacity(pairs.len());
+-    for (index, pair) in pairs.iter().enumerate() {
+-        // Most pairs come after all the ones before them.
++fn longest_increasing<'a>(
++    pairs: &'a mut [(usize, usize)],
++    tails: &mut Vec<usize>,
++    previous: &mut Vec<usize>,
++) -> &'a [(usize, usize)] {
++    tails.clear();
++    tails.reserve(pairs.len());
++    previous.clear();
++    previous.extend(pairs.iter().enumerate().map(|(index, pair)| {
+         let length = match tails.last() {
+             Some(&tail) if pairs[tail].0 < pair.0 => tails.len(),
+             _ => tails.partition_point(|&tail| pairs[tail].0 < pair.0),
+         };
+-        previous.push(if length == 0 {
++        let prev = if length == 0 {
+             usize::MAX
+         } else {
+             tails[length - 1]
+-        });
++        };
+         if length == tails.len() {
+             tails.push(index);
+         } else {
+             tails[length] = index;
+         }
+-    }
++        prev
++    }));
+     let mut start = pairs.len();
+     let mut index = tails.last().copied().unwrap_or(usize::MAX);
+     while index != usize::MAX {
+@@ -1635,59 +1871,53 @@ mod tests {
+ 
+     #[test]
+     fn keys_that_want_the_same_slot_are_told_apart() {
++        let mut scratch = MatchScratch::default();
+         for shift in [0, 3, 32, 60] {
+-            let painted = |key: u64| Painted {
+-                key: key << shift | key >> 60,
+-                region: DamageRegion::default(),
+-            };
+-            let before = [5, 1, 9, 13, 5, 2, 1, 5, 7, 3].map(painted);
+-            let after = [1, 6, 5, 5, 13, 9, 5, 5, 1, 1, 8, 3, 7].map(painted);
+-            let mut free = before.iter().map(|item| Some(item.key)).collect::<Vec<_>>();
+-            let expected = after.iter().enumerate().filter_map(|(new, item)| {
+-                let old = free.iter().position(|key| *key == Some(item.key))?;
++            let key = |k: u64| k << shift | k >> 60;
++            let before = [5, 1, 9, 13, 5, 2, 1, 5, 7, 3].map(key);
++            let after = [1, 6, 5, 5, 13, 9, 5, 5, 1, 1, 8, 3, 7].map(key);
++            let mut free = before.iter().copied().map(Some).collect::<Vec<_>>();
++            let expected = after.iter().enumerate().filter_map(|(new, &item)| {
++                let old = free.iter().position(|k| *k == Some(item))?;
+                 free[old] = None;
+                 Some((old, new))
+             });
+-            assert_eq!(matches(&before, &after), expected.collect::<Vec<_>>());
++            matches(&before, &after, &mut scratch);
++            assert_eq!(scratch.pairs, expected.collect::<Vec<_>>());
+         }
+     }
+ 
+     #[test]
+     fn reordered_duplicates_emit_old_gaps_before_new_gaps() {
+-        let painted = |key| Painted {
+-            key,
+-            region: region(key as i32, 0, key as i32 + 1, 1),
+-        };
+-        let before = [0, 1, 2, 1, 3, 4, 5, 6, 9].map(painted);
+-        let after = [0, 7, 2, 1, 1, 4, 8, 6, 9].map(painted);
++        let reg = |key: u64| region(key as i32, 0, key as i32 + 1, 1);
++        let before = [0, 1, 2, 1, 3, 4, 5, 6, 9];
++        let before_regions = before.map(reg);
++        let after = [0, 7, 2, 1, 1, 4, 8, 6, 9];
++        let expected_regions = after.map(reg);
+         let mut changed = Vec::new();
+-        let mut measured = after.map(|item| Painted {
+-            region: DamageRegion::default(),
+-            ..item
+-        });
++        let mut measured = Vec::new();
++        let mut scratch = MatchScratch::default();
+         changed_primitives(
+             &before,
++            &before_regions,
++            &after,
+             &mut measured,
+-            |index| after[index].region,
++            &mut scratch,
++            |index| expected_regions[index],
+             |area| changed.push(area.left),
+         );
+         assert_eq!(changed, [2, 3, 5, 7, 2, 8]);
+-        assert_eq!(
+-            measured.map(|item| item.region),
+-            after.map(|item| item.region)
+-        );
++        assert_eq!(measured, expected_regions);
+     }
+ 
+     #[test]
+     fn equal_primitives_are_paired_in_paint_order() {
+-        let painted = |key| Painted {
+-            key,
+-            region: DamageRegion::default(),
+-        };
+-        let before = [7, 9, 7, 7, 4, 9, 1].map(painted);
+-        let after = [9, 7, 9, 9, 1, 7, 1, 4].map(painted);
++        let before = [7, 9, 7, 7, 4, 9, 1];
++        let after = [9, 7, 9, 9, 1, 7, 1, 4];
++        let mut scratch = MatchScratch::default();
++        matches(&before, &after, &mut scratch);
+         assert_eq!(
+-            matches(&before, &after),
++            scratch.pairs,
+             [(1, 0), (0, 1), (5, 2), (6, 4), (2, 5), (4, 7)]
+         );
+     }
+@@ -1873,9 +2103,13 @@ mod tests {
+         let quads = [quad(5.0, 10.0)];
+         assert_eq!(advance(&mut damage, &quads, target, 1), whole);
+         assert!(advance(&mut damage, &quads, target, 1).is_empty());
+-        assert_eq!(damage.painted.len(), 1);
++        assert_eq!(damage.keys.len(), 1);
+         damage.reset();
+-        assert_eq!(damage.painted.capacity(), 0);
++        assert_eq!(damage.keys.capacity(), 0);
++        assert_eq!(damage.regions.capacity(), 0);
++        assert_eq!(damage.next_keys.capacity(), 0);
++        assert_eq!(damage.next_regions.capacity(), 0);
++        assert_eq!(damage.scratch.slots.capacity(), 0);
+         assert_eq!(advance(&mut damage, &quads, target, 1), whole);
+     }
+ 
+@@ -1947,20 +2181,23 @@ mod tests {
+ 
+     #[test]
+     fn only_primitives_that_changed_places_are_damaged() {
+-        let painted = |key| Painted {
+-            key,
+-            region: region(key as i32, 0, key as i32 + 1, 1),
+-        };
+-        let order = |keys: &[u64]| keys.iter().copied().map(painted).collect::<Vec<_>>();
++        let reg = |key: u64| region(key as i32, 0, key as i32 + 1, 1);
+         let changed = |before: &[u64], after: &[u64]| {
+             let mut damage = Damage::default();
+-            let after = order(after);
++            let before_regions = before.iter().copied().map(reg).collect::<Vec<_>>();
++            let expected_regions = after.iter().copied().map(reg).collect::<Vec<_>>();
++            let mut measured = Vec::new();
++            let mut scratch = MatchScratch::default();
+             changed_primitives(
+-                &order(before),
+-                &mut after.clone(),
+-                |index| after[index].region,
++                before,
++                &before_regions,
++                after,
++                &mut measured,
++                &mut scratch,
++                |index| expected_regions[index],
+                 |rect| damage.add(rect),
+             );
++            assert_eq!(measured, expected_regions);
+             damage.bounds
+         };
+         assert_eq!(
+@@ -1971,4 +2208,302 @@ mod tests {
+         assert_eq!(changed(&[7, 7, 1], &[7, 1]), region(7, 0, 8, 1));
+         assert!(changed(&[1, 2, 2, 3], &[1, 2, 2, 3]).is_empty());
+     }
++
++    #[test]
++    fn match_scratch_reuses_slots_across_shrinking_and_epoch_wrap() {
++        let mut scratch = MatchScratch::default();
++        let before_large: Vec<u64> = (0..128).map(|i| i % 17).collect();
++        let after_large: Vec<u64> = (0..96).rev().map(|i| i % 17).collect();
++        let check = |scratch: &mut MatchScratch, before: &[u64], after: &[u64]| {
++            let mut free = before.iter().copied().map(Some).collect::<Vec<_>>();
++            let expected: Vec<_> = after
++                .iter()
++                .enumerate()
++                .filter_map(|(new, &item)| {
++                    let old = free.iter().position(|k| *k == Some(item))?;
++                    free[old] = None;
++                    Some((old, new))
++                })
++                .collect();
++            matches(before, after, scratch);
++            assert_eq!(scratch.pairs, expected);
++        };
++        check(&mut scratch, &before_large, &after_large);
++        let cap = scratch.slots.len();
++        check(&mut scratch, &[3, 3, 3, 9, 3], &[9, 3, 3, 1, 3, 3]);
++        assert_eq!(scratch.slots.len(), cap);
++        scratch.epoch = u32::MAX;
++        check(&mut scratch, &[1, 2, 1, 3, 1], &[3, 1, 1, 1, 2, 1]);
++        assert_eq!(scratch.epoch, 1);
++    }
++
++    #[test]
++    fn direct_keys_for_shadows_underlines_and_polychrome_sprites_track_fields() {
++        use crate::{
++            AtlasTextureId, AtlasTextureKind, CornerCurve, Corners, PaddedBool32, TileId, black,
++            size, white,
++        };
++
++        let bounds = Bounds::new(
++            point(1.0.into(), 2.0.into()),
++            size(10.0.into(), 12.0.into()),
++        );
++        let mask = ContentMask { bounds };
++        let base_shadow = Shadow {
++            order: 0,
++            blur_radius: 4.0.into(),
++            bounds,
++            corner_radii: Corners::all(2.0.into()),
++            content_mask: mask,
++            color: black(),
++            shape_bounds: bounds,
++            shape_corner_radii: Corners::all(1.0.into()),
++            inset: PaddedBool32::from(false),
++            corner_curve: CornerCurve::Circular,
++            pad: 0,
++        };
++        let sk = shadow_key(&base_shadow);
++        assert_eq!(
++            sk,
++            shadow_key(&Shadow {
++                order: 99,
++                ..base_shadow
++            })
++        );
++        assert_ne!(
++            sk,
++            shadow_key(&Shadow {
++                blur_radius: 5.0.into(),
++                ..base_shadow
++            })
++        );
++        assert_ne!(
++            sk,
++            shadow_key(&Shadow {
++                inset: PaddedBool32::from(true),
++                ..base_shadow
++            })
++        );
++        assert_ne!(
++            sk,
++            shadow_key(&Shadow {
++                corner_curve: CornerCurve::Continuous,
++                ..base_shadow
++            })
++        );
++        assert_ne!(
++            sk,
++            shadow_key(&Shadow {
++                color: white(),
++                ..base_shadow
++            })
++        );
++        assert_ne!(
++            sk,
++            shadow_key(&Shadow {
++                pad: 1,
++                ..base_shadow
++            })
++        );
++
++        let base_underline = Underline {
++            order: 0,
++            wave_thickness: 1.5.into(),
++            bounds,
++            content_mask: mask,
++            color: black(),
++            thickness: 2.0.into(),
++            wavy: PaddedBool32::from(false),
++        };
++        let uk = underline_key(&base_underline);
++        assert_eq!(
++            uk,
++            underline_key(&Underline {
++                order: 7,
++                ..base_underline
++            })
++        );
++        assert_ne!(
++            uk,
++            underline_key(&Underline {
++                wave_thickness: 2.5.into(),
++                ..base_underline
++            })
++        );
++        assert_ne!(
++            uk,
++            underline_key(&Underline {
++                thickness: 3.0.into(),
++                ..base_underline
++            })
++        );
++        assert_ne!(
++            uk,
++            underline_key(&Underline {
++                wavy: PaddedBool32::from(true),
++                ..base_underline
++            })
++        );
++        assert_ne!(
++            uk,
++            underline_key(&Underline {
++                color: white(),
++                ..base_underline
++            })
++        );
++
++        let tile = AtlasTile {
++            texture_id: AtlasTextureId {
++                index: 0,
++                kind: AtlasTextureKind::Polychrome,
++            },
++            tile_id: TileId(1),
++            padding: 0,
++            bounds: Bounds::new(
++                point(DevicePixels(0), DevicePixels(0)),
++                size(DevicePixels(8), DevicePixels(8)),
++            ),
++        };
++        let base_sprite = PolychromeSprite {
++            order: 0,
++            corner_curve: CornerCurve::Circular,
++            pad: 0,
++            tile,
++            grayscale: PaddedBool32::from(false),
++            opacity: 1.0,
++            bounds,
++            content_mask: mask,
++            corner_radii: Corners::all(0.0.into()),
++        };
++        let pk = polychrome_sprite_key(&base_sprite);
++        assert_eq!(
++            pk,
++            polychrome_sprite_key(&PolychromeSprite {
++                order: 42,
++                ..base_sprite
++            })
++        );
++        assert_ne!(
++            pk,
++            polychrome_sprite_key(&PolychromeSprite {
++                pad: 1,
++                ..base_sprite
++            })
++        );
++        assert_ne!(
++            pk,
++            polychrome_sprite_key(&PolychromeSprite {
++                grayscale: PaddedBool32::from(true),
++                ..base_sprite
++            })
++        );
++        assert_ne!(
++            pk,
++            polychrome_sprite_key(&PolychromeSprite {
++                opacity: 0.5,
++                ..base_sprite
++            })
++        );
++        assert_ne!(
++            pk,
++            polychrome_sprite_key(&PolychromeSprite {
++                corner_curve: CornerCurve::Continuous,
++                ..base_sprite
++            })
++        );
++    }
++
++    #[test]
++    fn unit_sprite_key_shortcuts_stay_distinct_from_non_unit_and_negative_zero() {
++        use crate::{AtlasTextureId, AtlasTextureKind, TileId, black, size};
++
++        let bounds = Bounds::new(
++            point(1.0.into(), 2.0.into()),
++            size(10.0.into(), 12.0.into()),
++        );
++        let mask = ContentMask { bounds };
++        let tile = AtlasTile {
++            texture_id: AtlasTextureId {
++                index: 0,
++                kind: AtlasTextureKind::Monochrome,
++            },
++            tile_id: TileId(1),
++            padding: 0,
++            bounds: Bounds::new(
++                point(DevicePixels(0), DevicePixels(0)),
++                size(DevicePixels(8), DevicePixels(8)),
++            ),
++        };
++        let mut neg_zero = TransformationMatrix::unit();
++        neg_zero.translation[0] = -0.0;
++        let scaled = TransformationMatrix::unit().scale(size(2.0, 1.0));
++        let mono = MonochromeSprite {
++            order: 0,
++            animation: SpriteAnimationId::NONE,
++            tile,
++            bounds,
++            content_mask: mask,
++            color: black(),
++            transformation: TransformationMatrix::unit(),
++        };
++        assert_ne!(
++            monochrome_sprite_key(&mono),
++            monochrome_sprite_key(&MonochromeSprite {
++                transformation: neg_zero,
++                ..mono
++            })
++        );
++        assert_ne!(
++            monochrome_sprite_key(&mono),
++            monochrome_sprite_key(&MonochromeSprite {
++                transformation: scaled,
++                ..mono
++            })
++        );
++
++        let sub = SubpixelSprite {
++            order: 0,
++            pad: 0,
++            tile,
++            bounds,
++            content_mask: mask,
++            color: black(),
++            transformation: TransformationMatrix::unit(),
++        };
++        assert_ne!(
++            subpixel_sprite_key(&sub),
++            subpixel_sprite_key(&SubpixelSprite {
++                transformation: neg_zero,
++                ..sub
++            })
++        );
++        assert_ne!(
++            subpixel_sprite_key(&sub),
++            subpixel_sprite_key(&SubpixelSprite {
++                transformation: scaled,
++                ..sub
++            })
++        );
++        assert_ne!(
++            subpixel_sprite_key(&sub),
++            subpixel_sprite_key(&SubpixelSprite { pad: 1, ..sub })
++        );
++    }
++
++    #[test]
++    fn damage_cached_areas_match_region_areas_after_merges_and_overflows() {
++        let mut damage = Damage::default();
++        for index in 0..40 {
++            let x = (index % 8) * 30;
++            let y = (index / 8) * 30;
++            damage.add(region(x, y, x + 6, y + 6));
++            for slot in 0..damage.count {
++                assert_eq!(damage.areas[slot], damage.regions[slot].area());
++            }
++        }
++        damage.join_dense();
++        for slot in 0..damage.count {
++            assert_eq!(damage.areas[slot], damage.regions[slot].area());
++        }
++    }
+ }

@@ -1,0 +1,130 @@
+diff --git a/crates/gpui/src/transformation.rs b/crates/gpui/src/transformation.rs
+index 237fedf07..4b9ee905c 100644
+--- a/crates/gpui/src/transformation.rs
++++ b/crates/gpui/src/transformation.rs
+@@ -60,14 +60,19 @@ impl TransformationMatrix {
+     }
+ 
+     /// Returns true if this matrix is the identity transform.
+-    #[inline]
++    #[inline(always)]
+     pub fn is_unit(&self) -> bool {
+-        self.rotation_scale[0][0] == 1.0
+-            && self.rotation_scale[0][1] == 0.0
+-            && self.rotation_scale[1][0] == 0.0
+-            && self.rotation_scale[1][1] == 1.0
+-            && self.translation[0] == 0.0
+-            && self.translation[1] == 0.0
++        const ONE: u32 = 1.0f32.to_bits();
++        const MAG_MASK: u32 = 0x7fff_ffff;
++        let [[xx, xy], [yx, yy]] = self.rotation_scale;
++        let [tx, ty] = self.translation;
++        ((xx.to_bits() ^ ONE)
++            | (xy.to_bits() & MAG_MASK)
++            | (yx.to_bits() & MAG_MASK)
++            | (yy.to_bits() ^ ONE)
++            | (tx.to_bits() & MAG_MASK)
++            | (ty.to_bits() & MAG_MASK))
++            == 0
+     }
+ 
+     /// Move the origin by a given point
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index 32c10d608..d58ffb3c5 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -3496,13 +3496,26 @@ fn cull_copy_prefix<T: Copy>(
+ ) -> usize {
+     let prefix = &mut items[..limit];
+     let mut write = 0usize;
++    let mut run_start = None;
+     for read in 0..prefix.len() {
+-        if !should_cull(read, &prefix[read]) {
+-            if write != read {
+-                prefix[write] = prefix[read];
++        if should_cull(read, &prefix[read]) {
++            if let Some(start) = run_start.take() {
++                let run_len = read - start;
++                if write != start {
++                    prefix.copy_within(start..read, write);
++                }
++                write += run_len;
+             }
+-            write += 1;
++        } else if run_start.is_none() {
++            run_start = Some(read);
++        }
++    }
++    if let Some(start) = run_start {
++        let run_len = limit - start;
++        if write != start {
++            prefix.copy_within(start..limit, write);
+         }
++        write += run_len;
+     }
+     let removed = limit - write;
+     if removed > 0 {
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 3f7d4de91..ec0d72a84 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1993,9 +1993,8 @@ impl WindowGlyphCache {
+         if mask.is_empty() {
+             return Ok(());
+         }
+-        if self.hot_entries.is_none() {
+-            self.hot_entries = Some(alloc_hot_glyph_entries());
+-        }
++        let hot_entries = self.hot_entries.get_or_insert_with(alloc_hot_glyph_entries);
++        let hot_generation = self.hot_generation;
+         let run_key = run.params.key();
+         let run_hash = run_key.run_hash();
+         let scale_factor = run.params.scale_factor;
+@@ -2015,32 +2014,28 @@ impl WindowGlyphCache {
+             let key = run_key.with_glyph(glyph_id, subpixel_variant);
+             let slot_ix = (run_hash ^ ((glyph_id.0 as usize) << 2) ^ usize::from(subpixel_x))
+                 & HOT_GLYPH_MASK;
+-            if let Some(hot_entries) = self.hot_entries.as_deref() {
+-                let hot = hot_entries[slot_ix];
+-                if hot.generation == self.hot_generation && hot.key == key {
+-                    if let Some((tile_size, tile)) = hot.tile {
+-                        let bounds = Bounds::new(origin + hot.raster_origin, tile_size);
+-                        if is_visible(&bounds, &mask) {
+-                            paint(bounds, tile);
+-                        } else {
+-                            self.hides_glyphs |= is_above_or_below(&bounds, &mask);
+-                        }
++            let hot = hot_entries[slot_ix];
++            if hot.generation == hot_generation && hot.key == key {
++                if let Some((tile_size, tile)) = hot.tile {
++                    let bounds = Bounds::new(origin + hot.raster_origin, tile_size);
++                    if is_visible(&bounds, &mask) {
++                        paint(bounds, tile);
++                    } else {
++                        self.hides_glyphs |= is_above_or_below(&bounds, &mask);
+                     }
+-                    continue;
+                 }
++                continue;
+             }
+             if let Some(&glyph) = self.entries.get(&key) {
+                 if let Some(tile) = glyph.tile {
+                     let raster_origin = glyph.raster_bounds.origin.map(ScaledPixels::from);
+                     let tile_size = tile.bounds.size.map(ScaledPixels::from);
+-                    if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
+-                        hot_entries[slot_ix] = HotGlyphEntry {
+-                            key,
+-                            generation: self.hot_generation,
+-                            raster_origin,
+-                            tile: Some((tile_size, tile)),
+-                        };
+-                    }
++                    hot_entries[slot_ix] = HotGlyphEntry {
++                        key,
++                        generation: hot_generation,
++                        raster_origin,
++                        tile: Some((tile_size, tile)),
++                    };
+                     let bounds = Bounds::new(origin + raster_origin, tile_size);
+                     if is_visible(&bounds, &mask) {
+                         paint(bounds, tile);

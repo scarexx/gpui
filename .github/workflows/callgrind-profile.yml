@@ -118,7 +118,7 @@ jobs:
           bench_rs.write_text(text)
           print("Harness patched successfully.")
 
-      - name: Run callgrind profiling
+      - name: Run multi-candidate callgrind matrix
         env:
           CARGO_TERM_COLOR: always
           CALLGRIND_WARMUP: "4"
@@ -136,7 +136,6 @@ jobs:
             local bin
             bin=$(python3 -c 'import json; [print(o["executable"]) for l in open("/tmp/build.json") for o in [json.loads(l)] if o.get("reason")=="compiler-artifact" and o.get("executable") and o["target"]["name"]=="realistic_ui"]' | tail -n 1)
             test -x "$bin"
-            echo "Binary: $bin"
             "$bin" --bench --list > /tmp/bench_list.txt
             for scene in "${SCENARIOS[@]}"; do
               local bench_id
@@ -144,8 +143,6 @@ jobs:
               test -n "$bench_id"
               local out="/tmp/callgrind-out/${label}_${scene}.out"
               local log="/tmp/callgrind-out/${label}_${scene}.log"
-              local ann="/tmp/callgrind-out/${label}_${scene}.ann.txt"
-              local ann_inc="/tmp/callgrind-out/${label}_${scene}.inc.txt"
               echo "--- Running $label / $scene ---"
               valgrind --tool=callgrind \
                 --cache-sim=no \
@@ -156,27 +153,31 @@ jobs:
                 "$bin" --bench "^${bench_id}$" 2>&1 | tee "$log"
               grep -q 'CALLGRIND_DONE' "$log"
               grep '^summary:' "$out"
-              callgrind_annotate --threshold=100 --inclusive=no "$out" > "$ann" 2>/dev/null
-              callgrind_annotate --threshold=100 --inclusive=yes "$out" > "$ann_inc" 2>/dev/null
-              echo "=== SELF TOP 35 ($label / $scene) ==="
-              awk '/PROGRAM TOTALS/{p=1} p{print; if(++n>=40) exit}' "$ann"
             done
           }
 
           build_and_measure "baseline"
 
-          if [ -f callgrind/candidate.patch ]; then
-            git apply callgrind/candidate.patch
-            build_and_measure "candidate"
-          fi
+          git apply callgrind/painted_frame_gap.patch
+          CALLGRIND_TRACE_PF=1 build_and_measure "gap_pf_only"
+          git checkout -- crates/gpui/src/scene/painted_frame.rs
 
-          python3 callgrind/summarize.py
+          git apply callgrind/scene_transform_window.patch
+          build_and_measure "scene_tw_only"
+          git checkout -- crates/gpui/src/transformation.rs crates/gpui/src/scene.rs crates/gpui/src/window.rs
+
+          git apply callgrind/damage_only.patch
+          git apply callgrind/painted_frame_gap.patch
+          git apply callgrind/scene_transform_window.patch
+          build_and_measure "all_three"
+
+          python3 callgrind/summarize_matrix.py
 
       - name: Upload callgrind outputs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: callgrind-outputs
+          name: callgrind-matrix-outputs
           path: /tmp/callgrind-out/
 
       - name: Save Cargo cache

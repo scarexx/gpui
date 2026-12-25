@@ -1,0 +1,182 @@
+diff --git a/crates/gpui/src/scene/painted_frame.rs b/crates/gpui/src/scene/painted_frame.rs
+index 93ba83f17..17dfdfaf7 100644
+--- a/crates/gpui/src/scene/painted_frame.rs
++++ b/crates/gpui/src/scene/painted_frame.rs
+@@ -11,7 +11,7 @@ pub struct PaintedFrame {
+     quads: Vec<Quad>,
+     paths: Vec<PaintedPath>,
+     underlines: Vec<Underline>,
+-    monochrome_sprites: Vec<MonochromeSprite>,
++    monochrome_sprites: GapSprites,
+     subpixel_sprites: Vec<SubpixelSprite>,
+     polychrome_sprites: Vec<PolychromeSprite>,
+     effects: Vec<(DrawOrder, u64)>,
+@@ -35,7 +35,7 @@ impl PaintedFrame {
+         record_slice(&mut self.quads, &scene.quads);
+         record_slice(&mut self.paths, &scene.paths);
+         record_slice(&mut self.underlines, &scene.underlines);
+-        record_slice(&mut self.monochrome_sprites, &scene.monochrome_sprites);
++        self.monochrome_sprites.record(&scene.monochrome_sprites);
+         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
+         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
+         self.effects.clear();
+@@ -69,7 +69,7 @@ impl PaintedFrame {
+             // A spinner or a progress ring changes only paths, and there are far fewer of
+             // them than glyphs.
+             && self.paths == scene.paths
+-            && self.monochrome_sprites == scene.monochrome_sprites
++            && self.monochrome_sprites.matches(&scene.monochrome_sprites)
+             && self.subpixel_sprites == scene.subpixel_sprites
+             && self.polychrome_sprites == scene.polychrome_sprites
+             && self.shadows == scene.shadows
+@@ -84,6 +84,150 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
+         .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
+ }
+ 
++#[derive(Default)]
++struct GapSprites {
++    data: Vec<MonochromeSprite>,
++    gap_start: usize,
++    gap_len: usize,
++}
++
++impl GapSprites {
++    const SLACK: usize = 256;
++
++    #[inline(always)]
++    fn len(&self) -> usize {
++        self.data.len() - self.gap_len
++    }
++
++    #[inline(always)]
++    fn front(&self) -> &[MonochromeSprite] {
++        &self.data[..self.gap_start]
++    }
++
++    #[inline(always)]
++    fn back(&self) -> &[MonochromeSprite] {
++        &self.data[self.gap_start + self.gap_len..]
++    }
++
++    #[inline]
++    fn matches(&self, current: &[MonochromeSprite]) -> bool {
++        let front = self.front();
++        let back = self.back();
++        current.len() == front.len() + back.len()
++            && current[..front.len()] == *front
++            && current[front.len()..] == *back
++    }
++
++    fn record(&mut self, current: &[MonochromeSprite]) {
++        let old_len = self.len();
++        let new_len = current.len();
++        let recent = old_len.max(new_len);
++        if self.data.capacity() > 1024.max(recent * 4) {
++            self.data = current.to_vec();
++            self.gap_start = new_len;
++            self.gap_len = 0;
++            return;
++        }
++        if old_len == 0 {
++            self.data.clear();
++            self.data.extend_from_slice(current);
++            self.gap_start = new_len;
++            self.gap_len = 0;
++            return;
++        }
++        let front = self.front();
++        let back = self.back();
++        let common = old_len.min(new_len);
++        let front_prefix = front
++            .iter()
++            .zip(current.iter())
++            .take_while(|(a, b)| a == b)
++            .count();
++        let prefix = if front_prefix == front.len() && front_prefix < common {
++            front_prefix
++                + back
++                    .iter()
++                    .zip(current[front_prefix..].iter())
++                    .take_while(|(a, b)| a == b)
++                    .count()
++        } else {
++            front_prefix
++        };
++        let max_suffix = common - prefix;
++        let back_limit = back.len().min(max_suffix);
++        let back_suffix = back
++            .iter()
++            .rev()
++            .zip(current.iter().rev())
++            .take(back_limit)
++            .take_while(|(a, b)| a == b)
++            .count();
++        let suffix = if back_suffix == back.len() && back_suffix < max_suffix {
++            let rem = max_suffix - back_suffix;
++            back_suffix
++                + front
++                    .iter()
++                    .rev()
++                    .zip(current[..new_len - back_suffix].iter().rev())
++                    .take(rem)
++                    .take_while(|(a, b)| a == b)
++                    .count()
++        } else {
++            back_suffix
++        };
++        let old_mid_len = old_len - prefix - suffix;
++        let new_mid = &current[prefix..new_len - suffix];
++        if std::env::var_os("CALLGRIND_TRACE_PF").is_some() {
++            eprintln!(
++                "PF_TRACE old={old_len} new={new_len} prefix={prefix} suffix={suffix} old_mid={old_mid_len} new_mid={} gap=({}, {})",
++                new_mid.len(),
++                self.gap_start,
++                self.gap_len,
++            );
++        }
++        if old_mid_len == 0 && new_mid.is_empty() {
++            return;
++        }
++        if prefix == 0 && suffix == 0 {
++            self.data.clear();
++            self.data.extend_from_slice(current);
++            self.gap_start = new_len;
++            self.gap_len = 0;
++            return;
++        }
++        let target_gap = prefix + old_mid_len;
++        if self.gap_start < target_gap {
++            let shift = target_gap - self.gap_start;
++            self.data
++                .copy_within(self.gap_start + self.gap_len..self.gap_start + self.gap_len + shift, self.gap_start);
++            self.gap_start = target_gap;
++        } else if self.gap_start > target_gap {
++            let shift = self.gap_start - target_gap;
++            self.data
++                .copy_within(target_gap..self.gap_start, target_gap + self.gap_len);
++            self.gap_start = target_gap;
++        }
++        if new_mid.len() <= old_mid_len + self.gap_len {
++            self.data[prefix..prefix + new_mid.len()].copy_from_slice(new_mid);
++            self.gap_len = old_mid_len + self.gap_len - new_mid.len();
++            self.gap_start = prefix + new_mid.len();
++            return;
++        }
++        let slack = Self::SLACK;
++        let mut next = Vec::with_capacity(new_len + slack);
++        next.extend_from_slice(&current[..prefix + new_mid.len()]);
++        if !new_mid.is_empty() {
++            next.resize(prefix + new_mid.len() + slack, new_mid[0]);
++        } else {
++            next.resize(prefix + slack, current[0]);
++        }
++        next.extend_from_slice(&current[new_len - suffix..]);
++        self.data = next;
++        self.gap_start = prefix + new_mid.len();
++        self.gap_len = slack;
++    }
++}
++
+ fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
+     // Keep room for alternating frames, but not for a long-gone peak.
+     let recent = previous.len().max(current.len());
