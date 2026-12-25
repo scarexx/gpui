@@ -158,18 +158,10 @@ jobs:
 
           build_and_measure "baseline"
 
-          git apply callgrind/painted_frame_gap.patch
-          build_and_measure "gap_pf_only"
-          git checkout -- crates/gpui/src/scene/painted_frame.rs
-
-          git apply callgrind/scene_transform_window.patch
-          build_and_measure "scene_tw_only"
-          git checkout -- crates/gpui/src/transformation.rs crates/gpui/src/scene.rs
-
           git apply callgrind/damage_only.patch
           git apply callgrind/painted_frame_gap.patch
           git apply callgrind/scene_transform_window.patch
-          build_and_measure "all_three"
+          build_and_measure "combined"
 
           python3 callgrind/summarize_matrix.py
 

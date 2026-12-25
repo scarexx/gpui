@@ -1,5 +1,21 @@
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index 32c10d608..37b89b1f1 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -2910,6 +2910,11 @@ pub struct SpriteAnimationId(u32);
+ impl SpriteAnimationId {
+     /// No animation.
+     pub const NONE: Self = Self(u32::MAX);
++
++    #[inline(always)]
++    pub(super) fn raw(self) -> u32 {
++        self.0
++    }
+ }
+ 
+ impl Default for SpriteAnimationId {
 diff --git a/crates/gpui/src/scene/painted_frame.rs b/crates/gpui/src/scene/painted_frame.rs
-index 93ba83f17..43f6272a1 100644
+index 93ba83f17..2eb3e56b8 100644
 --- a/crates/gpui/src/scene/painted_frame.rs
 +++ b/crates/gpui/src/scene/painted_frame.rs
 @@ -11,7 +11,7 @@ pub struct PaintedFrame {
@@ -29,7 +45,7 @@ index 93ba83f17..43f6272a1 100644
              && self.subpixel_sprites == scene.subpixel_sprites
              && self.polychrome_sprites == scene.polychrome_sprites
              && self.shadows == scene.shadows
-@@ -84,6 +84,183 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
+@@ -84,6 +84,195 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
          .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
  }
  
@@ -41,45 +57,57 @@ index 93ba83f17..43f6272a1 100644
 +}
 +
 +#[inline(always)]
++fn pair_u32(a: u32, b: u32) -> u64 {
++    u64::from(a) | (u64::from(b) << 32)
++}
++
++#[inline(always)]
++fn pair_f32(a: f32, b: f32) -> u64 {
++    pair_u32(a.to_bits(), b.to_bits())
++}
++
++#[inline(always)]
 +fn same_sprite_bits(a: &MonochromeSprite, b: &MonochromeSprite) -> bool {
-+    let diff = (a.order ^ b.order)
-+        | u32::from(a.animation != b.animation)
-+        | (a.tile.texture_id.index ^ b.tile.texture_id.index)
-+        | ((a.tile.texture_id.kind as u32) ^ (b.tile.texture_id.kind as u32))
-+        | (a.tile.tile_id.0 ^ b.tile.tile_id.0)
-+        | (a.tile.padding ^ b.tile.padding)
-+        | ((a.tile.bounds.origin.x.0 ^ b.tile.bounds.origin.x.0) as u32)
-+        | ((a.tile.bounds.origin.y.0 ^ b.tile.bounds.origin.y.0) as u32)
-+        | ((a.tile.bounds.size.width.0 ^ b.tile.bounds.size.width.0) as u32)
-+        | ((a.tile.bounds.size.height.0 ^ b.tile.bounds.size.height.0) as u32)
-+        | (a.bounds.origin.x.0.to_bits() ^ b.bounds.origin.x.0.to_bits())
-+        | (a.bounds.origin.y.0.to_bits() ^ b.bounds.origin.y.0.to_bits())
-+        | (a.bounds.size.width.0.to_bits() ^ b.bounds.size.width.0.to_bits())
-+        | (a.bounds.size.height.0.to_bits() ^ b.bounds.size.height.0.to_bits())
-+        | (a.content_mask.bounds.origin.x.0.to_bits()
-+            ^ b.content_mask.bounds.origin.x.0.to_bits())
-+        | (a.content_mask.bounds.origin.y.0.to_bits()
-+            ^ b.content_mask.bounds.origin.y.0.to_bits())
-+        | (a.content_mask.bounds.size.width.0.to_bits()
-+            ^ b.content_mask.bounds.size.width.0.to_bits())
-+        | (a.content_mask.bounds.size.height.0.to_bits()
-+            ^ b.content_mask.bounds.size.height.0.to_bits())
-+        | (a.color.h.to_bits() ^ b.color.h.to_bits())
-+        | (a.color.s.to_bits() ^ b.color.s.to_bits())
-+        | (a.color.l.to_bits() ^ b.color.l.to_bits())
-+        | (a.color.a.to_bits() ^ b.color.a.to_bits())
-+        | (a.transformation.rotation_scale[0][0].to_bits()
-+            ^ b.transformation.rotation_scale[0][0].to_bits())
-+        | (a.transformation.rotation_scale[0][1].to_bits()
-+            ^ b.transformation.rotation_scale[0][1].to_bits())
-+        | (a.transformation.rotation_scale[1][0].to_bits()
-+            ^ b.transformation.rotation_scale[1][0].to_bits())
-+        | (a.transformation.rotation_scale[1][1].to_bits()
-+            ^ b.transformation.rotation_scale[1][1].to_bits())
-+        | (a.transformation.translation[0].to_bits()
-+            ^ b.transformation.translation[0].to_bits())
-+        | (a.transformation.translation[1].to_bits()
-+            ^ b.transformation.translation[1].to_bits());
++    let diff = (pair_u32(a.order, a.animation.raw()) ^ pair_u32(b.order, b.animation.raw()))
++        | (pair_u32(a.tile.texture_id.index, a.tile.texture_id.kind as u32)
++            ^ pair_u32(b.tile.texture_id.index, b.tile.texture_id.kind as u32))
++        | (pair_u32(a.tile.tile_id.0, a.tile.padding)
++            ^ pair_u32(b.tile.tile_id.0, b.tile.padding))
++        | (pair_u32(a.tile.bounds.origin.x.0 as u32, a.tile.bounds.origin.y.0 as u32)
++            ^ pair_u32(b.tile.bounds.origin.x.0 as u32, b.tile.bounds.origin.y.0 as u32))
++        | (pair_u32(a.tile.bounds.size.width.0 as u32, a.tile.bounds.size.height.0 as u32)
++            ^ pair_u32(b.tile.bounds.size.width.0 as u32, b.tile.bounds.size.height.0 as u32))
++        | (pair_f32(a.bounds.origin.x.0, a.bounds.origin.y.0)
++            ^ pair_f32(b.bounds.origin.x.0, b.bounds.origin.y.0))
++        | (pair_f32(a.bounds.size.width.0, a.bounds.size.height.0)
++            ^ pair_f32(b.bounds.size.width.0, b.bounds.size.height.0))
++        | (pair_f32(a.content_mask.bounds.origin.x.0, a.content_mask.bounds.origin.y.0)
++            ^ pair_f32(b.content_mask.bounds.origin.x.0, b.content_mask.bounds.origin.y.0))
++        | (pair_f32(a.content_mask.bounds.size.width.0, a.content_mask.bounds.size.height.0)
++            ^ pair_f32(b.content_mask.bounds.size.width.0, b.content_mask.bounds.size.height.0))
++        | (pair_f32(a.color.h, a.color.s) ^ pair_f32(b.color.h, b.color.s))
++        | (pair_f32(a.color.l, a.color.a) ^ pair_f32(b.color.l, b.color.a))
++        | (pair_f32(
++            a.transformation.rotation_scale[0][0],
++            a.transformation.rotation_scale[0][1],
++        ) ^ pair_f32(
++            b.transformation.rotation_scale[0][0],
++            b.transformation.rotation_scale[0][1],
++        ))
++        | (pair_f32(
++            a.transformation.rotation_scale[1][0],
++            a.transformation.rotation_scale[1][1],
++        ) ^ pair_f32(
++            b.transformation.rotation_scale[1][0],
++            b.transformation.rotation_scale[1][1],
++        ))
++        | (pair_f32(
++            a.transformation.translation[0],
++            a.transformation.translation[1],
++        ) ^ pair_f32(
++            b.transformation.translation[0],
++            b.transformation.translation[1],
++        ));
 +    diff == 0
 +}
 +
