@@ -156,12 +156,10 @@ jobs:
                 "$bin" --bench "^${bench_id}$" 2>&1 | tee "$log"
               grep -q 'CALLGRIND_DONE' "$log"
               grep '^summary:' "$out"
-              callgrind_annotate --threshold=100 --inclusive=no "$out" > "$ann"
-              callgrind_annotate --threshold=100 --inclusive=yes "$out" > "$ann_inc"
-              echo "=== SELF TOP 45 ($label / $scene) ==="
-              grep -E 'PROGRAM TOTALS|Ir\s' -A 50 "$ann" | head -n 55 || true
-              echo "=== INCLUSIVE TOP 40 ($label / $scene) ==="
-              grep -E 'PROGRAM TOTALS|Ir\s' -A 45 "$ann_inc" | head -n 50 || true
+              callgrind_annotate --threshold=100 --inclusive=no "$out" > "$ann" 2>/dev/null
+              callgrind_annotate --threshold=100 --inclusive=yes "$out" > "$ann_inc" 2>/dev/null
+              echo "=== SELF TOP 35 ($label / $scene) ==="
+              awk '/PROGRAM TOTALS/{p=1} p{print; if(++n>=40) exit}' "$ann"
             done
           }
 
@@ -170,51 +168,9 @@ jobs:
           if [ -f callgrind/candidate.patch ]; then
             git apply callgrind/candidate.patch
             build_and_measure "candidate"
-            python3 - <<'PY'
-            import re
-            from pathlib import Path
-
-            frames = 10
-            scenes = ["typing", "editor-scroll", "chat-scroll", "window-resize"]
-            data = {}
-            traces = {}
-            for label in ["baseline", "candidate"]:
-                for scene in scenes:
-                    text = Path(f"/tmp/callgrind-out/{label}_{scene}.out").read_text()
-                    m = re.search(r"^summary:\s*(\d+)", text, re.M)
-                    assert m, f"missing summary for {label}/{scene}"
-                    data[(label, scene)] = int(m.group(1)) / frames
-                    log = Path(f"/tmp/callgrind-out/{label}_{scene}.log").read_text()
-                    traces[(label, scene)] = [l for l in log.splitlines() if l.startswith("DRAW_TRACE ")]
-
-            print("\n### Whole-frame realistic_ui (x86-64 Linux, CpuHeadlessRenderer, callgrind Ir/frame)\n")
-            print("| scenario | baseline | candidate | delta | draw_trace_match |")
-            print("|---|---:|---:|---:|---|")
-            for scene in scenes:
-                b = data[("baseline", scene)]
-                c = data[("candidate", scene)]
-                match = traces[("baseline", scene)] == traces[("candidate", scene)]
-                print(f"| `{scene}` | {b/1e6:.2f} M | {c/1e6:.2f} M | {(c/b-1)*100:+.2f}% | {match} |")
-                if not match:
-                    print("DIFF:", traces[("baseline", scene)][:5], traces[("candidate", scene)][:5])
-            PY
-          else
-            python3 - <<'PY'
-            import re
-            from pathlib import Path
-
-            frames = 10
-            scenes = ["typing", "editor-scroll", "chat-scroll", "window-resize"]
-            print("\n### Baseline realistic_ui (x86-64 Linux, CpuHeadlessRenderer, callgrind Ir/frame)\n")
-            print("| scenario | Ir/frame |")
-            print("|---|---:|")
-            for scene in scenes:
-                text = Path(f"/tmp/callgrind-out/baseline_{scene}.out").read_text()
-                m = re.search(r"^summary:\s*(\d+)", text, re.M)
-                assert m, f"missing summary for baseline/{scene}"
-                print(f"| `{scene}` | {int(m.group(1))/frames/1e6:.2f} M |")
-            PY
           fi
+
+          python3 callgrind/summarize.py
 
       - name: Upload callgrind outputs
         if: always()
