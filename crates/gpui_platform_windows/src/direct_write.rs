@@ -50,7 +50,7 @@ use fallback_fonts::FallbackFonts;
 use glyph_batches::GlyphBatches;
 use plain_emoji::KnownEmoji;
 use plain_text::{PlainTextAnalyzer, PlainTextScratch};
-use shaped_words::ShapedWords;
+use shaped_words::{MultiFontWordCache, ShapedWords};
 
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
@@ -109,11 +109,19 @@ struct FontInfo {
     simple_text_needs_no_typography: OnceLock<bool>,
     language_drops_features: OnceLock<bool>,
     draws_own_face: AtomicBool,
+    scales_linearly: OnceLock<bool>,
     shaped_words: Mutex<ShapedWords>,
+    multi_font_words: MultiFontWordCache,
     known_emoji: Mutex<KnownEmoji>,
 }
 
 impl FontInfo {
+    fn scales_linearly(&self) -> bool {
+        *self
+            .scales_linearly
+            .get_or_init(|| shaped_words::font_scales_linearly(&self.font_face))
+    }
+
     fn glyph_for_char(&self, ch: char) -> Option<GlyphId> {
         let codepoint = ch as u32;
         let mut glyph_index = 0u16;
@@ -504,7 +512,9 @@ impl DirectWriteState {
                 simple_text_needs_no_typography: OnceLock::new(),
                 language_drops_features: OnceLock::new(),
                 draws_own_face: AtomicBool::new(false),
+                scales_linearly: OnceLock::new(),
                 shaped_words: Mutex::default(),
+                multi_font_words: MultiFontWordCache::default(),
                 known_emoji: Mutex::default(),
             },
             key,
@@ -547,7 +557,9 @@ impl DirectWriteState {
             simple_text_needs_no_typography: OnceLock::new(),
             language_drops_features: OnceLock::new(),
             draws_own_face: AtomicBool::new(false),
+            scales_linearly: OnceLock::new(),
             shaped_words: Mutex::default(),
+            multi_font_words: MultiFontWordCache::default(),
             known_emoji: Mutex::default(),
         })
     }
@@ -680,6 +692,9 @@ impl DirectWriteState {
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
         self.font_to_font_id.clear();
+        for font in &self.fonts {
+            font.multi_font_words.clear();
+        }
 
         Ok(())
     }
@@ -864,7 +879,9 @@ impl DirectWriteState {
                     simple_text_needs_no_typography: OnceLock::new(),
                     language_drops_features: OnceLock::new(),
                     draws_own_face: AtomicBool::new(false),
+                    scales_linearly: OnceLock::new(),
                     shaped_words: Mutex::default(),
+                    multi_font_words: MultiFontWordCache::default(),
                     known_emoji: Mutex::default(),
                 };
                 Some(font_info)
@@ -983,6 +1000,16 @@ impl DirectWriteState {
         if let Some(layout) =
             self.layout_plain_text(components, scratch, text, font_size, font_runs)
         {
+            return Ok(layout);
+        }
+        if let Some(layout) = self.layout_multi_font_words(
+            components,
+            scratch,
+            text,
+            font_size,
+            font_runs,
+            tab_interval,
+        ) {
             return Ok(layout);
         }
         self.layout_text(

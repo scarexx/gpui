@@ -157,12 +157,6 @@ pub(super) struct PlacedGlyph {
     pub(super) offset: DWRITE_GLYPH_OFFSET,
 }
 
-impl PlacedGlyph {
-    pub(super) fn at(self, start: usize) -> Self {
-        Self { start, ..self }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct PlainTextScratch {
     text: Vec<u16>,
@@ -221,6 +215,28 @@ impl PlainTextScratch {
         Some(())
     }
 
+    /// Shapes a pure-ASCII batch string directly with `IDWriteTextAnalyzer2` (without constructing
+    /// an `IDWriteTextLayout`) and returns the placed glyphs plus total advance width.
+    pub(super) fn shape_ascii_batch(
+        &mut self,
+        components: &DirectWriteComponents,
+        font: &FontInfo,
+        font_size: f32,
+        script: Script,
+        batch_text: &str,
+    ) -> Option<(&[PlacedGlyph], f64)> {
+        if !batch_text.is_ascii() || batch_text.is_empty() {
+            return None;
+        }
+        self.text.clear();
+        self.text.extend(batch_text.bytes().map(u16::from));
+        self.placed.clear();
+        let len = self.text.len();
+        self.shape_glyphs(components, font, font_size, script, 0..len, 0)?;
+        let width: f64 = self.placed.iter().map(|g| f64::from(g.advance)).sum();
+        Some((&self.placed, width))
+    }
+
     /// Shapes only the words that the font doesn't know yet.
     fn shape_words(
         &mut self,
@@ -237,8 +253,16 @@ impl PlainTextScratch {
             self.has_new_text = true;
             return self.shape_glyphs(components, font, font_size, script, range, 0);
         };
+        let scales_linearly = font.scales_linearly();
         let text = &self.text[range.clone()];
-        let part = words.place(font_size, script, text, &mut self.placed, &mut self.after);
+        let part = words.place(
+            font_size,
+            scales_linearly,
+            script,
+            text,
+            &mut self.placed,
+            &mut self.after,
+        );
         if part.is_empty() {
             return Some(());
         }
@@ -258,7 +282,14 @@ impl PlainTextScratch {
             properties: &self.text_properties,
             glyphs: &self.placed[first..],
         };
-        words.learn(font_size, script, &self.text[range], part, &shaped);
+        words.learn(
+            font_size,
+            scales_linearly,
+            script,
+            &self.text[range],
+            part,
+            &shaped,
+        );
         self.placed.extend(self.after.drain(..).rev());
         Some(())
     }
