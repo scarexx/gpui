@@ -1,0 +1,235 @@
+name: Callgrind profile realistic_ui
+
+on:
+  push:
+    branches: [callgrind-profile-80db010]
+  workflow_dispatch:
+
+jobs:
+  callgrind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux deps and valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            mesa-vulkan-drivers \
+            pkg-config \
+            valgrind
+
+      - name: Restore Cargo cache
+        id: cache-cargo
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: callgrind-profile-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            callgrind-profile-${{ runner.os }}-
+            callgrind-2494-${{ runner.os }}-
+
+      - name: Patch harness to use CpuHeadlessRenderer with incremental damage and exact frame loop
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+
+          cargo_toml = Path("crates/gpui_platform/Cargo.toml")
+          text = cargo_toml.read_text()
+          old = 'gpui_renderer_wgpu = { workspace = true, optional = true }\n'
+          new = old + 'gpui_renderer_cpu = { workspace = true, features = ["headless-renderer"] }\n'
+          assert old in text, "gpui_renderer_wgpu dep not found"
+          cargo_toml.write_text(text.replace(old, new, 1))
+
+          plat_rs = Path("crates/gpui_platform/src/gpui_platform.rs")
+          text = plat_rs.read_text()
+          old = 'target_os = "linux" => Ok(Some(Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?))),'
+          new = 'target_os = "linux" => Ok(Some(Box::new(gpui_renderer_cpu::CpuHeadlessRenderer::new()))),'
+          assert old in text, "linux headless renderer line not found"
+          plat_rs.write_text(text.replace(old, new, 1))
+
+          headless_rs = Path("crates/gpui_renderer_cpu/src/headless.rs")
+          text = headless_rs.read_text()
+          old_struct = "pub struct CpuHeadlessRenderer {\n    renderer: CpuRenderer,\n    pixels: Vec<u32>,\n}"
+          new_struct = "pub struct CpuHeadlessRenderer {\n    renderer: CpuRenderer,\n    pixels: Vec<u32>,\n    size: (usize, usize),\n}"
+          assert old_struct in text, "CpuHeadlessRenderer struct not found"
+          text = text.replace(old_struct, new_struct, 1)
+          old_def = "        Self {\n            renderer,\n            pixels: Vec::new(),\n        }"
+          new_def = "        Self {\n            renderer,\n            pixels: Vec::new(),\n            size: (0, 0),\n        }"
+          assert old_def in text, "CpuHeadlessRenderer::default not found"
+          text = text.replace(old_def, new_def, 1)
+          old_render = "        self.pixels.resize(width * height, 0);\n        self.renderer.forget();"
+          new_render = "        if self.size != (width, height) {\n            self.pixels.resize(width * height, 0);\n            self.size = (width, height);\n            self.renderer.forget();\n        }"
+          assert old_render in text, "CpuHeadlessRenderer::render not found"
+          text = text.replace(old_render, new_render, 1)
+          old_draw = "        self.renderer\n            .draw(scene, Canvas::new(&mut self.pixels, width, height), 1);"
+          new_draw = "        let regions = self.renderer.draw(scene, Canvas::new(&mut self.pixels, width, height), 1);\n        let px: i64 = regions.iter().map(|r| i64::from(r.right - r.left) * i64::from(r.bottom - r.top)).sum();\n        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n        static PIXELS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);\n        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);\n        PIXELS.fetch_add(px, std::sync::atomic::Ordering::Relaxed);\n        if std::env::var_os(\"CALLGRIND_TRACE_DAMAGE\").is_some() {\n            eprintln!(\"DRAW_TRACE n={} px={} regions={} size={}x{}\", COUNT.load(std::sync::atomic::Ordering::Relaxed), px, regions.len(), width, height);\n        }"
+          assert old_draw in text, "CpuHeadlessRenderer::draw not found"
+          text = text.replace(old_draw, new_draw, 1)
+          headless_rs.write_text(text)
+
+          frame_rs = Path("crates/gpui_renderer_cpu/src/frame.rs")
+          text = frame_rs.read_text()
+          old_threads = "let threads = if pixels < LARGE { 1 } else { *THREADS };"
+          new_threads = "let _ = &*THREADS; let threads = 1;"
+          assert old_threads in text, "Plan::new threads line not found"
+          frame_rs.write_text(text.replace(old_threads, new_threads, 1))
+
+          bench_rs = Path("crates/gpui/src/app/bench_context.rs")
+          text = bench_rs.read_text()
+          old_iter = "        bencher.iter(&mut benchmark);"
+          new_iter = """        if let Some(frames) = std::env::var("CALLGRIND_FRAMES")
+              .ok()
+              .and_then(|v| v.parse::<usize>().ok())
+          {
+              let warmup = std::env::var("CALLGRIND_WARMUP")
+                  .ok()
+                  .and_then(|v| v.parse::<usize>().ok())
+                  .unwrap_or(4);
+              for _ in 0..warmup {
+                  benchmark();
+              }
+              eprintln!("BEGIN_MEASURE");
+              callgrind_measure_frames(frames, &mut benchmark);
+              eprintln!("END_MEASURE");
+              eprintln!("CALLGRIND_DONE frames={frames}");
+              std::process::exit(0);
+          }
+          bencher.iter(&mut benchmark);"""
+          assert old_iter in text, "bencher.iter not found"
+          assert text.count(old_iter) == 2, f"expected 2 bencher.iter calls, got {text.count(old_iter)}"
+          text = text.replace(old_iter, new_iter)
+          text += "\n#[inline(never)]\nfn callgrind_measure_frames(frames: usize, benchmark: &mut dyn FnMut()) {\n    for _ in 0..frames {\n        benchmark();\n    }\n}\n"
+          bench_rs.write_text(text)
+          print("Harness patched successfully.")
+
+      - name: Run callgrind profiling
+        env:
+          CARGO_TERM_COLOR: always
+          CALLGRIND_WARMUP: "4"
+          CALLGRIND_FRAMES: "10"
+          CALLGRIND_TRACE_DAMAGE: "1"
+        run: |
+          set -euo pipefail
+          SCENARIOS=("typing" "editor-scroll" "chat-scroll" "window-resize")
+          mkdir -p /tmp/callgrind-out
+
+          build_and_measure() {
+            local label="$1"
+            echo "=== BUILDING: $label ==="
+            cargo bench -p gpui_platform --bench realistic_ui --features bench-support --no-run --message-format=json > /tmp/build.json
+            local bin
+            bin=$(python3 -c 'import json; [print(o["executable"]) for l in open("/tmp/build.json") for o in [json.loads(l)] if o.get("reason")=="compiler-artifact" and o.get("executable") and o["target"]["name"]=="realistic_ui"]' | tail -n 1)
+            test -x "$bin"
+            echo "Binary: $bin"
+            "$bin" --bench --list > /tmp/bench_list.txt
+            for scene in "${SCENARIOS[@]}"; do
+              local bench_id
+              bench_id=$(sed -nE 's/: (bench|benchmark)$//p' /tmp/bench_list.txt | grep -E "(^|/)${scene}$" | head -n 1 || true)
+              test -n "$bench_id"
+              local out="/tmp/callgrind-out/${label}_${scene}.out"
+              local log="/tmp/callgrind-out/${label}_${scene}.log"
+              local ann="/tmp/callgrind-out/${label}_${scene}.ann.txt"
+              local ann_inc="/tmp/callgrind-out/${label}_${scene}.inc.txt"
+              echo "--- Running $label / $scene ---"
+              valgrind --tool=callgrind \
+                --cache-sim=no \
+                --branch-sim=no \
+                --collect-atstart=no \
+                --toggle-collect='*callgrind_measure_frames*' \
+                --callgrind-out-file="$out" \
+                "$bin" --bench "^${bench_id}$" 2>&1 | tee "$log"
+              grep -q 'CALLGRIND_DONE' "$log"
+              grep '^summary:' "$out"
+              callgrind_annotate --threshold=100 --inclusive=no "$out" > "$ann"
+              callgrind_annotate --threshold=100 --inclusive=yes "$out" > "$ann_inc"
+              echo "=== SELF TOP 45 ($label / $scene) ==="
+              grep -E 'PROGRAM TOTALS|Ir\s' -A 50 "$ann" | head -n 55 || true
+              echo "=== INCLUSIVE TOP 40 ($label / $scene) ==="
+              grep -E 'PROGRAM TOTALS|Ir\s' -A 45 "$ann_inc" | head -n 50 || true
+            done
+          }
+
+          build_and_measure "baseline"
+
+          if [ -f callgrind/candidate.patch ]; then
+            git apply callgrind/candidate.patch
+            build_and_measure "candidate"
+            python3 - <<'PY'
+            import re
+            from pathlib import Path
+
+            frames = 10
+            scenes = ["typing", "editor-scroll", "chat-scroll", "window-resize"]
+            data = {}
+            traces = {}
+            for label in ["baseline", "candidate"]:
+                for scene in scenes:
+                    text = Path(f"/tmp/callgrind-out/{label}_{scene}.out").read_text()
+                    m = re.search(r"^summary:\s*(\d+)", text, re.M)
+                    assert m, f"missing summary for {label}/{scene}"
+                    data[(label, scene)] = int(m.group(1)) / frames
+                    log = Path(f"/tmp/callgrind-out/{label}_{scene}.log").read_text()
+                    traces[(label, scene)] = [l for l in log.splitlines() if l.startswith("DRAW_TRACE ")]
+
+            print("\n### Whole-frame realistic_ui (x86-64 Linux, CpuHeadlessRenderer, callgrind Ir/frame)\n")
+            print("| scenario | baseline | candidate | delta | draw_trace_match |")
+            print("|---|---:|---:|---:|---|")
+            for scene in scenes:
+                b = data[("baseline", scene)]
+                c = data[("candidate", scene)]
+                match = traces[("baseline", scene)] == traces[("candidate", scene)]
+                print(f"| `{scene}` | {b/1e6:.2f} M | {c/1e6:.2f} M | {(c/b-1)*100:+.2f}% | {match} |")
+                if not match:
+                    print("DIFF:", traces[("baseline", scene)][:5], traces[("candidate", scene)][:5])
+            PY
+          else
+            python3 - <<'PY'
+            import re
+            from pathlib import Path
+
+            frames = 10
+            scenes = ["typing", "editor-scroll", "chat-scroll", "window-resize"]
+            print("\n### Baseline realistic_ui (x86-64 Linux, CpuHeadlessRenderer, callgrind Ir/frame)\n")
+            print("| scenario | Ir/frame |")
+            print("|---|---:|")
+            for scene in scenes:
+                text = Path(f"/tmp/callgrind-out/baseline_{scene}.out").read_text()
+                m = re.search(r"^summary:\s*(\d+)", text, re.M)
+                assert m, f"missing summary for baseline/{scene}"
+                print(f"| `{scene}` | {int(m.group(1))/frames/1e6:.2f} M |")
+            PY
+          fi
+
+      - name: Upload callgrind outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: callgrind-outputs
+          path: /tmp/callgrind-out/
+
+      - name: Save Cargo cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: callgrind-profile-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
