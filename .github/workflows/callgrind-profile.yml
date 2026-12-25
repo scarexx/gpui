@@ -160,7 +160,7 @@ jobs:
 
           git apply callgrind/painted_frame_gap.patch
           build_and_measure "gap_pf_only"
-          git checkout -- crates/gpui/Cargo.toml crates/gpui/src/atlas.rs crates/gpui/src/color.rs crates/gpui/src/geometry.rs crates/gpui/src/transformation.rs crates/gpui/src/scene.rs crates/gpui/src/scene/painted_frame.rs
+          git checkout -- crates/gpui/src/scene/painted_frame.rs
 
           git apply callgrind/scene_transform_window.patch
           build_and_measure "scene_tw_only"
