@@ -1,0 +1,27 @@
+diff --git a/crates/gpui_renderer_cpu/src/blend.rs b/crates/gpui_renderer_cpu/src/blend.rs
+index e8e8c2e60..a0e45e14e 100644
+--- a/crates/gpui_renderer_cpu/src/blend.rs
++++ b/crates/gpui_renderer_cpu/src/blend.rs
+@@ -366,6 +366,7 @@ pub(crate) fn with_four(pixels: &mut [u32], first: usize, draw: impl FnOnce(&mut
+ }
+ 
+ /// Blends one color over a row, with a weight for every pixel. `pixels` can go on after them.
++#[inline(never)]
+ pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
+     let pixel = opaque_pixel(color);
+     let channels = channels(color);
+@@ -379,10 +380,13 @@ pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
+         if *weights == [FULL; 4] {
+             *block = [pixel; 4];
+         } else {
+-            blend_weighted(block, &colors, &each_channel(*weights));
++            blend_looked_up(block, &colors, &each_channel(*weights));
+         }
+     }
+     for (below, &weight) in pixel_tail.iter_mut().zip(weight_tail) {
++        if weight == 0 {
++            continue;
++        }
+         if weight == FULL {
+             *below = pixel;
+         } else {

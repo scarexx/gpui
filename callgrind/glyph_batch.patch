@@ -1,0 +1,212 @@
+diff --git a/crates/gpui_renderer_cpu/src/frame.rs b/crates/gpui_renderer_cpu/src/frame.rs
+index 8e8e53163..f45e034df 100644
+--- a/crates/gpui_renderer_cpu/src/frame.rs
++++ b/crates/gpui_renderer_cpu/src/frame.rs
+@@ -694,10 +694,8 @@ impl Painter {
+                     }
+                 }
+                 Primitives::MonochromeSprites(sprites) => {
+-                    let glyphs = &mut self.glyphs;
+-                    for sprite in sprites {
+-                        glyphs.draw_monochrome(sprite, frame.tiles, canvas, part);
+-                    }
++                    self.glyphs
++                        .draw_monochrome_batch(sprites, frame.tiles, canvas, part);
+                 }
+                 Primitives::SubpixelSprites(sprites) => {
+                     let glyphs = &mut self.glyphs;
+diff --git a/crates/gpui_renderer_cpu/src/glyph.rs b/crates/gpui_renderer_cpu/src/glyph.rs
+index 9690edae9..81e239e5b 100644
+--- a/crates/gpui_renderer_cpu/src/glyph.rs
++++ b/crates/gpui_renderer_cpu/src/glyph.rs
+@@ -45,35 +45,77 @@ impl Default for Glyphs {
+     }
+ }
+ 
++fn color_bits(color: Hsla) -> [u32; 4] {
++    let Hsla { h, s, l, a } = color;
++    [h, s, l, a].map(f32::to_bits)
++}
++
+ impl Glyphs {
+-    pub(crate) fn draw_monochrome(
++    pub(crate) fn draw_monochrome_batch(
+         &mut self,
+-        sprite: &MonochromeSprite,
++        sprites: &[MonochromeSprite],
+         tiles: Tiles<'_>,
+         canvas: &mut Canvas<'_>,
+         region: DamageRegion,
+     ) {
+-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
+-            return;
+-        }
+-        let Some(tile) = tiles.monochrome(&sprite.tile) else {
+-            return;
+-        };
++        let stride = canvas.stride();
+         let mut buffer = std::mem::take(&mut self.coverage);
+-        if let Some((area, tile)) = place(
+-            tile,
+-            &sprite.bounds,
+-            &sprite.content_mask,
+-            &sprite.transformation,
+-            region,
+-            &mut buffer,
+-        ) {
++        let mut index = 0;
++        while index < sprites.len() {
++            let sprite = &sprites[index];
++            let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
++            if !reaches(&transformed, region) {
++                index += 1;
++                continue;
++            }
++            let Some(tile) = tiles.monochrome(&sprite.tile) else {
++                index += 1;
++                continue;
++            };
++            let Some((area, tile)) = place(
++                tile,
++                &sprite.bounds,
++                &transformed,
++                &sprite.content_mask,
++                &sprite.transformation,
++                region,
++                &mut buffer,
++            ) else {
++                index += 1;
++                continue;
++            };
++            let first_color = color_bits(sprite.color);
+             let ink = ink(&mut self.inks, sprite.color, false, &self.correction);
+-            let stride = canvas.stride();
+             let pixels = canvas.pixels_from(area.left, area.top);
+             with_whole_blocks(pixels, stride, &tile, |pixels| {
+                 ink.blend_monochrome(pixels, stride, tile);
+             });
++            index += 1;
++            while index < sprites.len() && color_bits(sprites[index].color) == first_color {
++                let sprite = &sprites[index];
++                index += 1;
++                let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
++                if !reaches(&transformed, region) {
++                    continue;
++                }
++                let Some(tile) = tiles.monochrome(&sprite.tile) else {
++                    continue;
++                };
++                if let Some((area, tile)) = place(
++                    tile,
++                    &sprite.bounds,
++                    &transformed,
++                    &sprite.content_mask,
++                    &sprite.transformation,
++                    region,
++                    &mut buffer,
++                ) {
++                    let pixels = canvas.pixels_from(area.left, area.top);
++                    with_whole_blocks(pixels, stride, &tile, |pixels| {
++                        ink.blend_monochrome(pixels, stride, tile);
++                    });
++                }
++            }
+         }
+         self.coverage = buffer;
+     }
+@@ -86,7 +128,8 @@ impl Glyphs {
+         canvas: &mut Canvas<'_>,
+         region: DamageRegion,
+     ) {
+-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
++        let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
++        if !reaches(&transformed, region) {
+             return;
+         }
+         let Some(tile) = tiles.subpixel(&sprite.tile) else {
+@@ -96,6 +139,7 @@ impl Glyphs {
+         if let Some((area, tile)) = place(
+             tile,
+             &sprite.bounds,
++            &transformed,
+             &sprite.content_mask,
+             &sprite.transformation,
+             region,
+@@ -236,12 +280,8 @@ fn with_whole_blocks<T>(
+ 
+ /// Whether a sprite can cover a pixel of `region`. Of a frame that changed in a few places, most
+ /// can't, so this comes before anything that takes longer.
+-fn reaches(
+-    bounds: &Bounds<ScaledPixels>,
+-    transformation: &TransformationMatrix,
+-    region: DamageRegion,
+-) -> bool {
+-    let Bounds { origin, size } = transformed_bounds(transformation, *bounds);
++fn reaches(transformed: &Bounds<ScaledPixels>, region: DamageRegion) -> bool {
++    let Bounds { origin, size } = *transformed;
+     let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
+     left <= region.right as f32
+         && top <= region.bottom as f32
+@@ -266,13 +306,13 @@ impl GlyphTexel for u32 {
+ fn place<'a, T: GlyphTexel>(
+     tile: Tile<'a, T>,
+     bounds: &Bounds<ScaledPixels>,
++    transformed: &Bounds<ScaledPixels>,
+     mask: &ContentMask<ScaledPixels>,
+     transformation: &TransformationMatrix,
+     region: DamageRegion,
+     buffer: &'a mut Vec<T>,
+ ) -> Option<(DamageRegion, Tile<'a, T>)> {
+-    let transformed = transformed_bounds(transformation, *bounds);
+-    let area = covered(&transformed, mask, region);
++    let area = covered(transformed, mask, region);
+     if area.is_empty() {
+         return None;
+     }
+@@ -496,18 +536,29 @@ fn columns_inside(corners: &[[i64; 2]; 4], y: i32) -> Range<i32> {
+     start..end
+ }
+ 
++#[inline(always)]
+ pub(crate) fn transformed_bounds(
+     matrix: &TransformationMatrix,
+     bounds: Bounds<ScaledPixels>,
+ ) -> Bounds<ScaledPixels> {
+     let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
+     let [tx, ty] = matrix.translation;
+-    // As integers, all six numbers are compared at once.
+     if [xx, xy, yx, yy, tx, ty].map(f32::to_bits)
+         == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits)
+     {
+         return bounds;
+     }
++    transformed_corners(matrix, bounds)
++}
++
++#[cold]
++#[inline(never)]
++fn transformed_corners(
++    matrix: &TransformationMatrix,
++    bounds: Bounds<ScaledPixels>,
++) -> Bounds<ScaledPixels> {
++    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
++    let [tx, ty] = matrix.translation;
+     let [first, rest @ ..] = [
+         bounds.origin,
+         bounds.top_right(),
+@@ -614,11 +665,14 @@ mod tests {
+                     bottom: side as i32 - 1,
+                 };
+                 let mut buffer = Vec::new();
++                let transform = TransformationMatrix::unit();
++                let transformed = transformed_bounds(&transform, bounds);
+                 let (area, result) = place(
+                     tile,
+                     &bounds,
++                    &transformed,
+                     &ContentMask { bounds },
+-                    &TransformationMatrix::unit(),
++                    &transform,
+                     region,
+                     &mut buffer,
+                 )
