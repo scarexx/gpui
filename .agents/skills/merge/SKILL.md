@@ -25,48 +25,73 @@ to `gh pr` and `gh run` commands because `gh` may otherwise default to a fork.
 
 ## 1. Check the tools
 
-Require `git`, `cargo` and an authenticated `gh`:
+Use jj if `jj --no-pager root` succeeds in the worktree. Otherwise use git.
+Follow the matching instructions below throughout, and don't mix in git
+commands that change a jj repository.
+
+Require `cargo`, an authenticated `gh` and, when not using jj, `git`:
 
 ```sh
-git --version && cargo --version && gh auth status
+cargo --version && gh auth status
 ```
 
 Stop if any of them fails. `bash` (for `./script/check-todos`) and `npx` (for
 prettier) are optional. If either is missing, note the checks you skipped and
 rely on CI for them.
 
+With jj, pass `--no-pager` to every command so that long output doesn't wait for
+input.
+
 ## 2. Find the remotes and the user's role
 
-Remote names vary, so discover them instead of assuming `origin`:
+Remote names vary, so discover them with `jj git remote list` or
+`git remote -v` instead of assuming `origin`:
 
-- **Upstream remote:** run `git remote -v` and pick the remote whose URL points
-  at `zed-industries/gpui` on GitHub, over HTTPS or SSH. If none does, add one
-  named `upstream` with `git remote add upstream https://github.com/zed-industries/gpui`
-  (pick another name if `upstream` is taken).
+- **Upstream remote:** pick the remote whose URL points at
+  `zed-industries/gpui` on GitHub, over HTTPS or SSH. If none does, add
+  `https://github.com/zed-industries/gpui` as `upstream` (pick another name if
+  it's taken) with `jj git remote add` or `git remote add`.
 - **Role:** `gh api repos/zed-industries/gpui --jq .permissions` shows whether
   the user can push (`push`) and is a maintainer (`maintain` or `admin`).
-- **Push remote:** if the current branch already tracks a remote branch
-  (`git rev-parse --abbrev-ref --symbolic-full-name @{push}`), push to that
-  remote. Otherwise, a user with push access pushes to the upstream remote. A
-  user without it pushes to the remote whose URL points at their own fork of
+- **Push remote:** if the change's branch is already on a GitHub remote, push
+  to that remote. Check with `jj bookmark list --all-remotes <branch>`
+  (ignore `@git`, which isn't a real remote) or
+  `git rev-parse --abbrev-ref --symbolic-full-name '@{push}'`. Otherwise, a
+  user with push access pushes to the upstream remote. A user without it
+  pushes to the remote whose URL points at their own fork of
   `zed-industries/gpui` (check with `gh repo view <owner>/<repo> --json isFork,parent`).
   If they have no fork remote, stop and ask whether to fork the repository
-  with `gh repo fork --remote`; forking creates a repository on their account.
+  with `gh repo fork zed-industries/gpui --clone=false` and add the fork as a
+  remote; forking creates a repository on their account.
 
-Below, `<upstream>` and `<push-remote>` stand for the names you found.
+Below, `<upstream>` and `<push-remote>` stand for the names you found, and
+`<branch>` for the topic branch, which jj calls a bookmark.
 
 ## 3. Preflight
 
-1. Run `git fetch <upstream>`, and also `git fetch <push-remote>` if it's
-   different.
-2. Find the change: `git log --oneline <upstream>/main..HEAD` plus any
-   uncommitted work in `git status`.
+1. Fetch `<upstream>`, and also `<push-remote>` if it's different, with
+   `jj git fetch --remote <remote>` or `git fetch <remote>`.
+2. Find the change:
+   - jj: `jj log -r 'main@<upstream>..@'` and `jj status`. The working copy is
+     itself a commit, `@`, and jj adds new files to it automatically, so check
+     it for stray files.
+   - git: `git log --oneline <upstream>/main..HEAD` plus any uncommitted work
+     in `git status`.
 3. Commit uncommitted work that belongs to the change. Stop if the worktree
    holds unrelated work you can't separate safely.
-4. Stop if the change is empty or already on `<upstream>/main`.
-5. A PR should be about one thing (`CONTRIBUTING.md`). Stop if the change
+   - jj: if `@` has changes but no description, run `jj commit -m '<message>'`,
+     naming the change's paths if unrelated files must stay behind. If `@` has
+     changes and a description, run `jj new`. Either way, the change now ends
+     at `@-`, and the steps below rely on that. Commit later fixes with
+     `jj commit` too.
+   - git: `git add` the relevant paths and `git commit`.
+4. Stop if the change is empty or already on upstream `main`.
+5. If the branch was pushed before, stop if its remote copy has commits by
+   someone else that the local one lacks. jj may show this as a conflicted
+   bookmark.
+6. A PR should be about one thing (`CONTRIBUTING.md`). Stop if the change
    mixes unrelated features or refactoring, and suggest how to split it.
-6. If applications using GPUI could notice the change (see the top of
+7. If applications using GPUI could notice the change (see the top of
    `release_notes/README.md`), make sure it adds a fragment with any nontrivial
    migration steps. Write one from the diff if it's missing. Run
    `./script/release-notes check` and commit the fragment with the change.
@@ -74,13 +99,36 @@ Below, `<upstream>` and `<push-remote>` stand for the names you found.
 
 ## 4. Branch and rebase
 
-- On `main` or a detached HEAD, create a topic branch with a short descriptive
-  name. Otherwise use the current branch.
-- Run `git rebase <upstream>/main` non-interactively.
-- On conflicts, resolve them when the intended result is clear from both
-  sides, keeping unrelated upstream work intact, then `git rebase --continue`.
-  When the intent is ambiguous, run `git rebase --abort` and report the
-  conflicting files and why you stopped.
+Use the change's existing topic branch, or create one with a short descriptive
+name. Resolve conflicts when the intended result is clear from both sides,
+keeping unrelated upstream work intact. When the intent is ambiguous, undo the
+rebase and report the conflicting files and why you stopped.
+
+With jj:
+
+- `jj bookmark list -r 'main@<upstream>..@'` shows the change's bookmarks. Stop
+  if there are several and it isn't clear which one to land. Then create the
+  bookmark, or move it to the end of the change, with
+  `jj bookmark set <branch> -r '@-'`.
+- Run `jj rebase -b '@' -o 'main@<upstream>'`. If jj refuses because a commit
+  is immutable, stop. Don't pass `--ignore-immutable`.
+- The rebase succeeds even when it leaves conflicts, so always check
+  `jj log -r 'main@<upstream>..@ & conflicts()'`.
+- Inspect every conflict before resolving any. To undo the rebase, find it in
+  `jj op log` and run `jj op revert <operation-id>`. Don't use `jj op restore`,
+  which also rolls back later operations from other workspaces.
+- Resolve the oldest conflicted commit first: `jj new <change-id>`, edit the
+  files, then `jj squash`. Descendants rebase automatically, so check
+  `'main@<upstream>..<branch> & conflicts()'` and repeat until it's empty.
+  Finish with `jj new <branch>`.
+
+With git:
+
+- On `main` or a detached HEAD, run `git switch -c <branch>`.
+- Run `GIT_EDITOR=true git rebase <upstream>/main`.
+- After resolving conflicts, stage the files and run
+  `GIT_EDITOR=true git rebase --continue`. To undo the rebase, run
+  `git rebase --abort`.
 
 ## 5. Verify locally
 
@@ -132,9 +180,17 @@ checklist when creating or updating the PR description.
 
 ## 7. Push and open the PR
 
-- Push the branch to `<push-remote>`. After a rebase, use
-  `git push --force-with-lease` on this branch only. Never force-push `main`
-  or someone else's branch.
+- Push the branch to `<push-remote>`. Never force-push `main` or someone else's
+  branch.
+  - jj: bookmarks don't follow new commits, so run
+    `jj bookmark set <branch> -r '@-'` again, then
+    `jj git push --remote <push-remote> --bookmark <branch>`. This also
+    updates rebased branches, and fails if the remote branch moved since the
+    last fetch.
+  - git: `git push -u <push-remote> <branch>`, adding `--force-with-lease` if
+    you rebased an already pushed branch.
+- If the push is rejected because the remote moved, go back to step 3. Don't
+  force it.
 - Find an existing PR with
   `gh pr list --repo zed-industries/gpui --head <branch> --state open`. If one
   exists, update its title or body with `gh pr edit` only where you changed
@@ -150,7 +206,8 @@ The required check is `tests_pass`, the aggregate job in
 `.github/workflows/run_tests.yml`. If the repository's rulesets now name other
 required checks, watch those too.
 
-- Record the SHA you pushed. Confirm the PR's `headRefOid` matches it and
+- Record the SHA you pushed (`jj log --no-graph -r <branch> -T commit_id` or
+  `git rev-parse HEAD`). Confirm the PR's `headRefOid` matches it and
   watch all checks with
   `gh pr checks <number> --repo zed-industries/gpui --watch`, then read the
   required ones with `--required` once the watch ends. Right after a push,
@@ -163,8 +220,9 @@ required checks, watch those too.
   workflow run. Report that as pending, not as a failure.
 - If a check fails, read the failing job's log
   (`gh run view <run-id> --repo zed-industries/gpui --log-failed`). If your
-  change caused the failure, fix it, verify locally, push, and watch again. If
-  it didn't, or you can't fix it, stop and report the failing run's URL.
+  change caused the failure, fix it, verify locally, push as in step 7, and
+  watch again. If it didn't, or you can't fix it, stop and report the
+  failing run's URL.
 
 ## 9. Queue and watch (maintainers only)
 

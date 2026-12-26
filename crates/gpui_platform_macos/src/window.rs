@@ -161,6 +161,10 @@ unsafe fn build_classes() {
                 reset_cursor_rects as extern "C" fn(_, Sel),
             );
             decl.add_method(
+                sel!(cursorUpdate:),
+                cursor_update as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
                 sel!(pressureChangeWithEvent:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
@@ -3059,6 +3063,27 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
 
         let bounds: NSRect = msg_send![this, bounds];
         let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
+    }
+}
+
+/// AppKit can send this every frame while a native view moves, and each set
+/// re-renders a customized pointer, so skip the cursor already showing.
+extern "C" fn cursor_update(this: &AnyObject, _: Sel, event: *mut AnyObject) {
+    // SAFETY: AppKit calls this on the main thread for GPUIView instances, whose
+    // WINDOW_STATE_IVAR is initialized when the view is created.
+    unsafe {
+        let window_state = get_window_state(this);
+        let cursor_style = {
+            let lock = window_state.lock();
+            (!native_views::native_view_sets_cursor(&lock)).then_some(lock.cursor_style)
+        };
+        if let Some(style) = cursor_style {
+            let current: *mut AnyObject = msg_send![class!(NSCursor), currentCursor];
+            if current == native_cursor(style) {
+                return;
+            }
+        }
+        let _: () = msg_send![super(this, class!(NSView)), cursorUpdate: event];
     }
 }
 

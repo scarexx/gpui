@@ -523,8 +523,8 @@ impl MissingGlyphCallbackSlot {
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
-    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux and
-    /// FreeBSD, and [`QuitMode::Explicit`] on macOS, iOS and the web.
+    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux,
+    /// FreeBSD and illumos, and [`QuitMode::Explicit`] on macOS, iOS and the web.
     #[default]
     Default,
     /// Quit automatically when the last window is closed.
@@ -2254,7 +2254,7 @@ impl App {
 
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     #[deprecated(
         since = "0.4.0",
         note = "use read_clipboard(ClipboardKind::Primary) instead"
@@ -2265,7 +2265,7 @@ impl App {
 
     /// Writes data to the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     #[deprecated(
         since = "0.4.0",
         note = "use write_clipboard(ClipboardKind::Primary, item) instead"

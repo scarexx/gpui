@@ -3483,12 +3483,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 }
 
 fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::Result<xkb::Keymap> {
+    let file = File::from(fd);
+    anyhow::ensure!(
+        size > 0 && size as u64 <= file.metadata()?.len(),
+        "invalid Wayland keymap size: {size}"
+    );
     // SAFETY: The compositor doesn't modify the keymap after sending it, and the mapping is
     // private and read-only.
     let mapped_keymap = unsafe {
         memmap2::MmapOptions::new()
             .len(size)
-            .map_copy_read_only(&File::from(fd))
+            .map_copy_read_only(&file)
     }
     .context("mapping the keymap")?;
     let keymap_text = mapped_keymap

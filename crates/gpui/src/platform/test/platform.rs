@@ -88,6 +88,7 @@ impl TestPlatform {
                     target_os = "windows" => { crate::OperatingSystem::Windows }
                     target_os = "linux" => { crate::OperatingSystem::Linux }
                     target_os = "freebsd" => { crate::OperatingSystem::FreeBsd }
+                    target_os = "illumos" => { crate::OperatingSystem::Illumos }
                     target_os = "ios" => { crate::OperatingSystem::Ios }
                     target_os = "android" => { crate::OperatingSystem::Android }
                     target_family = "wasm" => {
@@ -103,6 +104,7 @@ impl TestPlatform {
                         target_os = "windows",
                         target_os = "linux",
                         target_os = "freebsd",
+                        target_os = "illumos",
                         target_os = "ios",
                         target_os = "android"
                     ) => { crate::PlatformTarget::Native }

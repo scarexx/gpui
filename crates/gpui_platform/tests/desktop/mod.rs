@@ -7,7 +7,7 @@ pub(crate) use window_options::window_options;
 
 pub(crate) fn skip_without_display() -> bool {
     cfg_select! {
-        any(target_os = "linux", target_os = "freebsd") => {
+        any(target_os = "linux", target_os = "freebsd", target_os = "illumos") => {
             use std::env::var_os;
             let x11 = cfg!(feature = "x11") && var_os("DISPLAY").is_some();
             let wayland = cfg!(feature = "wayland")

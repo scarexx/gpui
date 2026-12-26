@@ -52,6 +52,11 @@ If you target one OS, enable only the features you need:
 | Windows | None                      | Uses Win32 and DirectWrite.   |
 | Linux   | `wayland`, `x11`, or both | Required for visible windows. |
 | FreeBSD | `wayland`, `x11`, or both | Required for visible windows. |
+| illumos | `text-system`             | Headless apps only.           |
+
+On illumos, start your app with `gpui_platform::headless()`. Don't enable
+`wayland` or `x11`: they don't build there. Without `text-system`, every
+character has the same width.
 
 Optional features:
 

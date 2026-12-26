@@ -2710,7 +2710,7 @@ fn types_key_char(modifiers: Modifiers, os: OperatingSystem) -> bool {
         // These platforms leave `key_char` empty for shortcuts and type with Option.
         OperatingSystem::Mac | OperatingSystem::Ios => true,
         // AltGr is not one of these modifiers, so Control and Alt always make a shortcut.
-        OperatingSystem::Linux | OperatingSystem::FreeBsd => {
+        OperatingSystem::Linux | OperatingSystem::FreeBsd | OperatingSystem::Illumos => {
             !modifiers.platform && !modifiers.control && !modifiers.alt
         }
         // AltGr arrives as Control and Alt, while either one alone makes a shortcut.

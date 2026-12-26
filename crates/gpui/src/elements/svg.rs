@@ -142,7 +142,8 @@ impl Element for Svg {
             global_id,
             inspector_id,
             bounds,
-            bounds.size,
+            // Scroll clamping adds the padding, and an SVG has no children to scroll.
+            Default::default(),
             window,
             cx,
             |_, _, hitbox, _, _| hitbox,

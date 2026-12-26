@@ -688,10 +688,10 @@ fn file_picker_path(uri: &ashpd::Uri) -> Option<PathBuf> {
 impl Platform for LinuxPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
-            os: if cfg!(target_os = "freebsd") {
-                gpui::OperatingSystem::FreeBsd
-            } else {
-                gpui::OperatingSystem::Linux
+            os: std::cfg_select! {
+                target_os = "freebsd" => gpui::OperatingSystem::FreeBsd,
+                target_os = "illumos" => gpui::OperatingSystem::Illumos,
+                target_os = "linux" => gpui::OperatingSystem::Linux,
             },
             target: gpui::PlatformTarget::Native,
         }

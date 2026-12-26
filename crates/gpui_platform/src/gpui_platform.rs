@@ -23,12 +23,13 @@ pub fn application() -> gpui::Application {
 
 /// Returns an app that runs without a display server or GPU.
 ///
-/// On Linux, macOS and Windows, its windows lay out, shape text and run frames on a timer, but
-/// show nothing and receive no input from the system. Send them input with
+/// On Linux, FreeBSD, illumos, macOS and Windows, its windows lay out, shape text and run frames on
+/// a timer, but show nothing and receive no input from the system. Send them input with
 /// [`gpui::Window::dispatch_event`]. iOS and the web have no headless mode and open real windows.
 ///
 /// On Linux and FreeBSD, enable the `text-system`, `wayland` or `x11` feature to shape text. Without
-/// them, every character has the same width.
+/// them, every character has the same width. illumos supports only headless apps: enable
+/// `text-system` there, not `wayland` or `x11`.
 pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
@@ -39,7 +40,7 @@ pub fn headless() -> gpui::Application {
 /// display server. Set another initial mode with [`gpui::Application::with_windowing`], and
 /// switch later with [`gpui::App::request_windowing`].
 #[cfg(all(
-    any(target_os = "linux", target_os = "freebsd"),
+    any(target_os = "linux", target_os = "freebsd", target_os = "illumos"),
     not(target_env = "ohos")
 ))]
 pub fn linux(allowed_modes: gpui::WindowingModes) -> gpui::Application {
@@ -80,7 +81,7 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
                 .expect("failed to initialize Windows platform"),
         ),
         all(
-            any(target_os = "linux", target_os = "freebsd"),
+            any(target_os = "linux", target_os = "freebsd", target_os = "illumos"),
             not(target_env = "ohos")
         ) => gpui_platform_linux::current_platform(headless),
         target_family = "wasm" => {
@@ -99,7 +100,7 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
 /// # Panics
 ///
 /// Panics if this process can't show windows, for example without a Wayland or X11 display on
-/// Linux and FreeBSD.
+/// Linux and FreeBSD. Always panics on illumos, which only supports headless apps.
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 pub fn visual_test_platform() -> Rc<dyn Platform> {
     cfg_select! {
@@ -108,10 +109,9 @@ pub fn visual_test_platform() -> Rc<dyn Platform> {
                 .expect("failed to initialize Windows platform"),
         ),
         all(
-            any(target_os = "linux", target_os = "freebsd"),
+            any(target_os = "linux", target_os = "freebsd", target_os = "illumos"),
             not(target_env = "ohos")
         ) => gpui_platform_linux::visual_test_platform(),
-        // Apple platforms can open windows without connecting first.
         _ => current_platform(false),
     }
 }

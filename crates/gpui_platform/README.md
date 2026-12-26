@@ -15,7 +15,8 @@ cargo add gpui gpui_platform --features gpui_platform/font-kit,gpui_platform/way
 
 `font-kit` enables text rendering on macOS. `wayland` and `x11` enable the
 corresponding display protocols on Linux and FreeBSD. You can leave all three
-enabled on Windows.
+enabled on Windows. On illumos, GPUI supports only headless apps: leave out
+`wayland` and `x11`, and enable `text-system` to shape text.
 
 Put this in `src/main.rs` and run `cargo run`:
 

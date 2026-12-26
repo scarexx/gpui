@@ -640,7 +640,8 @@ impl Element for Img {
             global_id,
             inspector_id,
             bounds,
-            bounds.size,
+            // Scroll clamping adds the padding, and an image has no children to scroll.
+            Default::default(),
             window,
             cx,
             |style, _, hitbox, window, cx| {

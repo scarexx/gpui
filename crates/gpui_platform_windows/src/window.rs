@@ -1527,19 +1527,27 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                // SAFETY: `GetActiveWindow` queries the calling thread's active window with no pointers.
+                if !this.is_registered() || this.hwnd == unsafe { GetActiveWindow() } {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
+                    hwnd: this.hwnd,
                     dwFlags: FLASHW_ALL,
                     uCount: 1,
                     dwTimeout: 0,
                 };
-                unsafe { FlashWindowEx(&info).ok().log_err() };
+                // SAFETY: `this` is registered on this UI thread and `info` lives for the call.
+                let _ = unsafe { FlashWindowEx(&info) };
             })
             .detach();
     }
@@ -7889,6 +7897,27 @@ pub(crate) mod tests {
         })?;
         assert_eq!(before?, DWMSBT_MAINWINDOW);
         assert_eq!(after?, DWMSBT_NONE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mica_request_below_build_22621_leaves_the_window_opaque() -> anyhow::Result<()> {
+        use gpui::WindowBackgroundAppearance::{
+            MicaAltBackdrop, MicaBackdrop, Opaque, Transparent,
+        };
+
+        let reported = with_custom_title_bar(|_, hwnd, _, platform| {
+            let state = &platform
+                .window_for_test(hwnd)
+                .unwrap()
+                .state
+                .background_appearance;
+            [MicaBackdrop, MicaAltBackdrop, Transparent].map(|requested| {
+                super::apply_background_appearance(hwnd, 19045, state, requested).unwrap();
+                state.get()
+            })
+        })?;
+        assert_eq!(reported, [Opaque, Opaque, Transparent]);
         Ok(())
     }
 

@@ -198,11 +198,12 @@ define_class!(
     }
 
     unsafe impl UIGestureRecognizerDelegate for MetalView {
-        // Only the back-gesture recognizer uses this view as its delegate.
+        // UIKit asks the view about every recognizer attached to it. `should_begin_gesture`
+        // decides the answer for each one.
         #[unsafe(method(gestureRecognizerShouldBegin:))]
         fn gesture_recognizer_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
             self.ivars()
-                .with_window(|window| window.begin_back_gesture(recognizer))
+                .with_window(|window| window.should_begin_gesture(recognizer))
                 .unwrap_or(false)
         }
     }
@@ -260,6 +261,9 @@ pub(crate) struct IosWindowState {
     back_gesture_start: Cell<Option<Point<Pixels>>>,
     /// Where the keyboard is, in screen coordinates.
     keyboard_frame: Cell<CGRect>,
+    /// The window's back-gesture recognizer. The view answers for every recognizer attached
+    /// to it, so this identifies the one whose begin depends on an element's claim.
+    back_recognizer: Retained<UIScreenEdgePanGestureRecognizer>,
     /// Current mouse position (from touch)
     mouse_position: Cell<Point<Pixels>>,
     /// Current modifiers
@@ -408,6 +412,7 @@ impl IosWindow {
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
             keyboard_frame: Cell::new(CGRect::ZERO),
+            back_recognizer,
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
             renderer: Mutex::new(renderer),
@@ -560,6 +565,17 @@ impl IosWindowState {
         self.callbacks
             .input
             .with(|callback| callback(PlatformInput::Scroll(event)));
+    }
+
+    /// Whether UIKit may begin `recognizer` on the view. Only the window's back-gesture
+    /// recognizer waits for an element to claim it; every other recognizer attached to the
+    /// view gets UIView's default answer, which is to begin.
+    fn should_begin_gesture(&self, recognizer: &UIGestureRecognizer) -> bool {
+        let back: &UIGestureRecognizer = &self.back_recognizer;
+        if !std::ptr::eq(back, recognizer) {
+            return true;
+        }
+        self.begin_back_gesture(recognizer)
     }
 
     /// Offers a starting back gesture to GPUI, returning whether an element
