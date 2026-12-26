@@ -29,8 +29,6 @@ type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 /// The largest buffer that Metal copies into the command buffer itself.
 const INLINE_BYTES: usize = 4096;
-/// Threads per threadgroup of every compute entry point.
-const WORKGROUP: usize = 8;
 /// The largest width and height of a texture.
 const MAX_SIZE: u32 = 16384;
 /// Metal has this many texture and buffer slots per stage that a binding number can name.
@@ -47,7 +45,7 @@ const IDLE_ENCODES: u64 = 64;
 pub(super) struct Effects {
     modules: HashMap<*const u8, Result<Module, String>>,
     draws: HashMap<DrawKey, Result<RenderPipeline, String>>,
-    computes: HashMap<(*const u8, &'static str), Result<ComputePipeline, String>>,
+    computes: HashMap<(*const u8, &'static str), Result<(ComputePipeline, [u32; 3]), String>>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// Intermediate textures and copies of frames, shared by all effects.
     pool: EffectTexturePool<PoolKey, Texture>,
@@ -67,7 +65,7 @@ type DrawKey = (
 
 struct Module {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    entry_points: HashMap<String, String>,
+    entry_points: HashMap<String, (String, [u32; 3])>,
 }
 
 /// What a pooled texture has to match to be used again.
@@ -802,7 +800,7 @@ impl Effects {
         else {
             anyhow::bail!("not a compute step");
         };
-        let pipeline = self.compute_pipeline(device, shader, entry)?;
+        let (pipeline, workgroup_size) = self.compute_pipeline(device, shader, entry)?;
         self.keep(&pipeline);
         encoder.setComputePipelineState(&pipeline);
         for (slot, binding) in bindings.iter().enumerate() {
@@ -834,9 +832,9 @@ impl Effects {
                 depth: 1,
             },
             MTLSize {
-                width: WORKGROUP,
-                height: WORKGROUP,
-                depth: 1,
+                width: workgroup_size[0] as usize,
+                height: workgroup_size[1] as usize,
+                depth: workgroup_size[2] as usize,
             },
         );
         Ok(())
@@ -1135,15 +1133,16 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         shader: &EffectShader,
         entry: &'static str,
-    ) -> Result<ComputePipeline> {
+    ) -> Result<(ComputePipeline, [u32; 3])> {
         let key = (shader.source.as_ptr(), entry);
         if !self.computes.contains_key(&key) {
             let pipeline = self
                 .function(device, shader, entry, MTLFunctionType::Kernel)
-                .and_then(|function| {
-                    device
+                .and_then(|(function, workgroup_size)| {
+                    let state = device
                         .newComputePipelineStateWithFunction_error(&function)
-                        .map_err(|error| anyhow::anyhow!("{error}"))
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                    Ok((state, workgroup_size))
                 })
                 .map_err(|error| format!("{}: {entry}: {error:#}", shader.label));
             self.computes.insert(key, pipeline);
@@ -1181,8 +1180,8 @@ impl Effects {
     ) -> Result<RenderPipeline> {
         let descriptor = MTLRenderPipelineDescriptor::new();
         descriptor.setLabel(Some(&NSString::from_str(fragment)));
-        let vertex = self.function(device, shader, vertex, MTLFunctionType::Vertex)?;
-        let fragment_function =
+        let (vertex, _) = self.function(device, shader, vertex, MTLFunctionType::Vertex)?;
+        let (fragment_function, _) =
             self.function(device, shader, fragment, MTLFunctionType::Fragment)?;
         descriptor.setVertexFunction(Some(&vertex));
         descriptor.setFragmentFunction(Some(&fragment_function));
@@ -1207,7 +1206,10 @@ impl Effects {
         shader: &EffectShader,
         entry: &str,
         kind: MTLFunctionType,
-    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>> {
+    ) -> Result<(
+        Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>,
+        [u32; 3],
+    )> {
         let module = self
             .modules
             .entry(shader.source.as_ptr())
@@ -1216,7 +1218,7 @@ impl Effects {
             })
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let name = module
+        let (name, workgroup_size) = module
             .entry_points
             .get(entry)
             .with_context(|| format!("no entry point {entry}"))?;
@@ -1228,7 +1230,7 @@ impl Effects {
             function.functionType() == kind,
             "{entry} is an entry point of another stage"
         );
-        Ok(function)
+        Ok((function, *workgroup_size))
     }
 }
 
@@ -1252,7 +1254,7 @@ fn compile(device: &ProtocolObject<dyn MTLDevice>, shader: &EffectShader) -> Res
     })
 }
 
-fn translate(source: &str) -> Result<(String, HashMap<String, String>)> {
+fn translate(source: &str) -> Result<(String, HashMap<String, (String, [u32; 3])>)> {
     let module = naga::front::wgsl::parse_str(source)
         .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
     let info = naga::valid::Validator::new(
@@ -1305,7 +1307,10 @@ fn translate(source: &str) -> Result<(String, HashMap<String, String>)> {
         .map(|(entry, name)| {
             Ok((
                 entry.name.clone(),
-                name.map_err(|error| anyhow::anyhow!("{error}"))?,
+                (
+                    name.map_err(|error| anyhow::anyhow!("{error}"))?,
+                    entry.workgroup_size,
+                ),
             ))
         })
         .collect::<Result<_>>()?;
@@ -1942,6 +1947,59 @@ mod tests {
         let pixels = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
         // Red background inverted to cyan (BGRA = [255, 255, 0, 255]).
         assert_eq!(bgra(&pixels, 56, 32), [255, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_steps_use_their_declared_workgroup_size() -> Result<()> {
+        const FILL_16X16: EffectShader = EffectShader {
+            label: "fill_16x16",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var out: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(16, 16)
+                fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+                    textureStore(out, vec2<i32>(id.xy), vec4<f32>(0.0, 1.0, 0.0, 1.0));
+                }
+            ",
+        };
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        let effect = BackdropEffect {
+            bounds,
+            textures: vec![EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: FILL_16X16,
+                    entry: "fill",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [4, 4],
+                },
+                EffectStep::Draw {
+                    shader: SAMPLE_TEXTURE,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![EffectBinding::Texture(0)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds),
+                },
+            ],
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(effect_primitive(effect));
+        let pixels = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
+        assert_eq!(bgra(&pixels, 48, 48), [0, 255, 0, 255]);
         Ok(())
     }
 
