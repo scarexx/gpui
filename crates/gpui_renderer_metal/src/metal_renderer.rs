@@ -739,6 +739,7 @@ impl MetalRenderer {
         let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
         if reads_target && layer.framebufferOnly() {
             layer.setFramebufferOnly(false);
+            self.invalidate_drawable_damage();
         }
         // A drawable acquired before the layer changed can't be sampled.
         let acquired =
@@ -857,8 +858,14 @@ impl MetalRenderer {
         if let Some(batch) = self.offscreen_instances.take() {
             Self::retire_instance_batch(batch, &command_buffer);
         }
-        let encoded =
-            self.encode_scene_damaged(scene, texture, viewport_size, &command_buffer, damage);
+        let encoded = self.encode_scene_damaged_inner(
+            scene,
+            texture,
+            viewport_size,
+            &command_buffer,
+            damage,
+            has_offscreen,
+        );
         if encoded.is_err() && has_offscreen {
             // Later frames may sample the offscreen textures without drawing them again.
             command_buffer.commit();
@@ -884,6 +891,29 @@ impl MetalRenderer {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
+        self.encode_scene_damaged_inner(
+            scene,
+            texture,
+            viewport_size,
+            command_buffer,
+            damage,
+            false,
+        )
+    }
+
+    fn encode_scene_damaged_inner(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        damage: Option<Bounds<DevicePixels>>,
+        commit_on_error: bool,
+    ) -> Result<()> {
+        let offscreen = self
+            .offscreen
+            .as_deref()
+            .is_some_and(|pending| ptr::eq(pending, command_buffer));
         self.group_targets
             .prepare(&self.device, scene.composite_groups())?;
         let encoded = self.encode_prepared_scene_damaged(
@@ -892,6 +922,8 @@ impl MetalRenderer {
             viewport_size,
             command_buffer,
             damage,
+            offscreen,
+            commit_on_error,
         );
         match encoded {
             Ok(()) => {
@@ -899,12 +931,19 @@ impl MetalRenderer {
                 Ok(())
             }
             Err(error) => {
-                self.group_targets.pool.release_unsubmitted();
+                // Keep targets out of the free list whenever this command buffer will still be
+                // committed (pending offscreen work or caller committing after an error).
+                if offscreen || commit_on_error {
+                    self.group_targets.retire_encoded(command_buffer);
+                } else {
+                    self.group_targets.pool.release_unsubmitted();
+                }
                 Err(error)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_prepared_scene_damaged(
         &mut self,
         scene: &Scene,
@@ -912,11 +951,9 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         damage: Option<Bounds<DevicePixels>>,
+        offscreen: bool,
+        commit_on_error: bool,
     ) -> Result<()> {
-        let offscreen = self
-            .offscreen
-            .as_deref()
-            .is_some_and(|pending| ptr::eq(pending, command_buffer));
         let mut pending = if offscreen {
             self.offscreen_instances.take()
         } else {
@@ -950,7 +987,7 @@ impl MetalRenderer {
         );
         if offscreen {
             self.offscreen_instances = Some(batch);
-        } else if result.is_ok() {
+        } else if result.is_ok() || commit_on_error {
             Self::retire_instance_batch(batch, command_buffer);
         }
         result
@@ -1360,11 +1397,16 @@ impl MetalRenderer {
                             for custom in run {
                                 match custom.effect() {
                                     Some(placed) => effects.push(effect::Job::placed(placed)),
-                                    None => blurred.push(self.encode_backdrop(
-                                        custom,
-                                        command_buffer,
-                                        texture,
-                                    )?),
+                                    None => {
+                                        match self.encode_backdrop(custom, command_buffer, texture)
+                                        {
+                                            Ok(blur) => blurred.push(blur),
+                                            Err(error) => {
+                                                self.end_backdrops();
+                                                return Err(error);
+                                            }
+                                        }
+                                    }
                                 }
                                 painted = backdrops.next().unwrap_or(quad_count);
                             }
@@ -1376,14 +1418,20 @@ impl MetalRenderer {
                                     &effects,
                                 )?;
                             }
-                            command_encoder = new_command_encoder_for_texture(
+                            command_encoder = match new_command_encoder_for_texture(
                                 command_buffer,
                                 texture,
                                 &depth_texture,
                                 viewport_size,
                                 clear_color,
                                 false,
-                            )?;
+                            ) {
+                                Ok(encoder) => encoder,
+                                Err(error) => {
+                                    self.end_backdrops();
+                                    return Err(error);
+                                }
+                            };
                             set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
                             self.draw_opaque_quads(
                                 start..painted,
@@ -4755,6 +4803,346 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             renderer.render_scene_to_image(&recorded, group_device_size(64, 48))?;
         assert_eq!(plain_image.as_bytes(), recorded_image.as_bytes());
         assert_eq!(renderer.group_target_frame().len(), 1);
+        Ok(())
+    }
+
+    fn oversized_scene_with_group() -> Scene {
+        let mut scene = Scene::default();
+        group_viewport(&mut scene, true);
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: Bounds::new(Point::default(), size(ScaledPixels(32.), ScaledPixels(24.))),
+        });
+        let quad = solid(0., 0., 8., 8., gpui::red().opacity(0.5));
+        scene.insert_primitive(quad);
+        scene.pop_layer();
+        scene.finish();
+        let count = MAX_INSTANCE_BUFFER_SIZE / mem::size_of::<gpui::Quad>() + 1;
+        scene.quads.resize(count, quad);
+        scene
+    }
+
+    #[test]
+    fn failed_frame_with_pending_offscreen_retires_batch_and_group_targets() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(64), DevicePixels(48));
+        let target = make_shared_test_target(&renderer, extent);
+        let pictures = [picture(640, 360, 1), picture(640, 360, 2)];
+
+        let first = insert_picture(&renderer, 1, &pictures[0]);
+        let first_texture = renderer
+            .sprite_atlas
+            .metal_texture(first.texture_id)
+            .unwrap();
+        let offscreen = renderer.new_scene_texture(size(DevicePixels(16), DevicePixels(16)))?;
+        let _blurred = renderer.blur(&offscreen, 2.)?;
+        assert!(renderer.offscreen.is_some());
+        assert!(renderer.offscreen_instances.is_none());
+
+        // Hold up the queue so the committed shared command buffer stays in flight.
+        let event = renderer.device.newSharedEvent().unwrap();
+        let hold_up = renderer.command_queue.commandBuffer().unwrap();
+        hold_up.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+        hold_up.commit();
+
+        let oversized = oversized_scene_with_group();
+        assert!(renderer.render_frame(&oversized, &target, extent).is_err());
+        assert!(renderer.offscreen.is_none());
+
+        let free_while_in_flight = renderer.group_targets.pool.free_len();
+        let retired_while_in_flight = renderer.group_targets.pool.retired_len();
+
+        // Removing picture 1 and inserting picture 2 while the committed command buffer is still
+        // running must not reuse `first_texture`.
+        renderer.sprite_atlas.remove(&picture_key(1));
+        let second = insert_picture(&renderer, 2, &pictures[1]);
+        let second_texture = renderer
+            .sprite_atlas
+            .metal_texture(second.texture_id)
+            .unwrap();
+        let reused_in_flight = std::ptr::eq(&*second_texture, &*first_texture);
+
+        event.setSignaledValue(1);
+        let drain = renderer.command_queue.commandBuffer().unwrap();
+        drain.commit();
+        drain.waitUntilCompleted();
+
+        assert_eq!(free_while_in_flight, 0);
+        assert_eq!(retired_while_in_flight, 1);
+        assert!(!reused_in_flight);
+
+        renderer.group_targets.reclaim(true);
+        assert_eq!(renderer.group_targets.pool.free_len(), 1);
+        assert_eq!(renderer.group_targets.pool.retired_len(), 0);
+        assert!(!renderer.instance_buffer_pool.lock().buffers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_offscreen_encode_retires_group_targets_until_next_frame_completes() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(64), DevicePixels(48));
+        let offscreen = renderer.new_scene_texture(extent)?;
+        let oversized = oversized_scene_with_group();
+
+        assert!(renderer.encode_offscreen(&oversized, &offscreen).is_err());
+        assert!(renderer.offscreen.is_some());
+        assert_eq!(renderer.group_targets.pool.free_len(), 0);
+        assert_eq!(renderer.group_targets.pool.retired_len(), 1);
+
+        renderer.render_scene_to_image(&Scene::default(), extent)?;
+        renderer.group_targets.reclaim(true);
+        assert_eq!(renderer.group_targets.pool.free_len(), 1);
+        assert_eq!(renderer.group_targets.pool.retired_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_frame_without_offscreen_releases_group_targets_immediately() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(64), DevicePixels(48));
+        let target = make_shared_test_target(&renderer, extent);
+        let oversized = oversized_scene_with_group();
+
+        assert!(renderer.render_frame(&oversized, &target, extent).is_err());
+        assert_eq!(renderer.group_targets.pool.retired_len(), 0);
+        assert_eq!(renderer.group_targets.pool.free_len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn framebuffer_only_switch_invalidates_stale_drawable_damage() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let extent = size(DevicePixels(64), DevicePixels(64));
+        renderer.update_drawable_size(extent);
+        let plain = make_quad_scene(&[(0., 0., 64., 64., gpui::red())]);
+        renderer.draw_damaged(&plain, None);
+        assert!(renderer.layer().unwrap().framebufferOnly());
+        let old_key = renderer.drawable_damage[0].0;
+
+        let mut backdrop = make_quad_scene(&[(0., 0., 64., 64., gpui::blue())]);
+        insert_backdrop(&mut renderer, &mut backdrop, [16., 16., 32., 32.], 2.)?;
+        backdrop.finish();
+        let part = Bounds::new(
+            gpui::point(DevicePixels(4), DevicePixels(4)),
+            size(DevicePixels(8), DevicePixels(8)),
+        );
+        renderer.draw_damaged(&backdrop, Some(part));
+        assert!(!renderer.layer().unwrap().framebufferOnly());
+        assert!(
+            !renderer
+                .drawable_damage
+                .iter()
+                .any(|(key, _)| *key == old_key),
+            "old framebufferOnly drawable key remained in drawable_damage after setFramebufferOnly(false)"
+        );
+        assert_eq!(
+            renderer.take_drawable_damage(old_key, extent, Some(part)),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_pass_rejects_non_finite_bounds_and_unreadable_inputs() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(16), DevicePixels(16));
+        let valid_bounds =
+            Bounds::new(Point::default(), size(ScaledPixels(16.), ScaledPixels(16.)));
+        let valid_mask = ContentMask {
+            bounds: valid_bounds,
+        };
+        let readable = renderer.new_scene_texture(extent)?;
+        let mut layer_renderer = MetalRenderer::new(Default::default(), false, false)?;
+        layer_renderer.update_drawable_size(extent);
+        let unreadable = layer_renderer
+            .layer()
+            .context("missing layer")?
+            .nextDrawable()
+            .context("missing drawable")?
+            .texture();
+        assert!(!unreadable.usage().contains(MTLTextureUsage::ShaderRead));
+
+        for bounds in [
+            Bounds::new(
+                gpui::point(ScaledPixels(f32::NAN), ScaledPixels(0.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            Bounds::new(
+                gpui::point(ScaledPixels(0.), ScaledPixels(f32::INFINITY)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            Bounds::new(
+                Point::default(),
+                size(ScaledPixels(f32::INFINITY), ScaledPixels(16.)),
+            ),
+            Bounds::new(
+                Point::default(),
+                size(ScaledPixels(16.), ScaledPixels(f32::NEG_INFINITY)),
+            ),
+            Bounds::new(
+                Point::default(),
+                size(ScaledPixels(f32::NAN), ScaledPixels(16.)),
+            ),
+        ] {
+            let mut scene = Scene::default();
+            let pass = gpui::CustomPass {
+                source: COPY_SHADER,
+                vertex: "copy_vertex",
+                fragment: "copy_fragment",
+                bounds,
+                content_mask: valid_mask,
+                uniforms: &[0.; 4],
+                vertices: &[],
+                vertex_count: 3,
+            };
+            assert!(
+                renderer
+                    .paint_custom(&mut scene, pass, Some(&*readable))
+                    .is_err()
+            );
+            assert!(
+                renderer
+                    .paint_backdrop(&mut scene, pass, BackdropBlur::default(), None)
+                    .is_err()
+            );
+            assert!(scene.customs.is_empty());
+        }
+
+        let mut scene = Scene::default();
+        let pass = gpui::CustomPass {
+            source: COPY_SHADER,
+            vertex: "copy_vertex",
+            fragment: "copy_fragment",
+            bounds: valid_bounds,
+            content_mask: valid_mask,
+            uniforms: &[0.; 4],
+            vertices: &[],
+            vertex_count: 3,
+        };
+        assert!(
+            renderer
+                .paint_custom(&mut scene, pass, Some(&*unreadable))
+                .is_err()
+        );
+        assert!(
+            renderer
+                .paint_inputs(
+                    &mut scene,
+                    pass,
+                    [Some(readable.clone()), Some(unreadable.clone())]
+                )
+                .is_err()
+        );
+        assert!(
+            renderer
+                .paint_backdrop(&mut scene, pass, BackdropBlur::default(), Some(unreadable))
+                .is_err()
+        );
+        assert!(scene.customs.is_empty());
+
+        // A NaN content mask must clip the custom pass out rather than drawing unclipped.
+        let source_scene = make_quad_scene(&[(0., 0., 16., 16., gpui::red())]);
+        renderer.encode_offscreen(&source_scene, &readable)?;
+        let nan_mask = ContentMask {
+            bounds: Bounds::new(
+                gpui::point(ScaledPixels(f32::NAN), ScaledPixels(0.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+        };
+        let mut masked_scene = Scene::default();
+        renderer.paint_custom(
+            &mut masked_scene,
+            gpui::CustomPass {
+                content_mask: nan_mask,
+                ..pass
+            },
+            Some(&*readable),
+        )?;
+        masked_scene.finish();
+        let image = renderer.render_scene_to_image(&masked_scene, extent)?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == [0, 0, 0, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn blur_and_encode_offscreen_validate_inputs_before_touching_offscreen() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(16), DevicePixels(16));
+        let valid = renderer.new_scene_texture(extent)?;
+        let read_only_tile = insert_picture(&renderer, 1, &picture(16, 16, 1));
+        let read_only = renderer
+            .sprite_atlas
+            .metal_texture(read_only_tile.texture_id)
+            .context("missing atlas texture")?;
+        assert!(read_only.usage().contains(MTLTextureUsage::ShaderRead));
+        assert!(!read_only.usage().contains(MTLTextureUsage::RenderTarget));
+
+        let mut layer_renderer = MetalRenderer::new(Default::default(), false, false)?;
+        layer_renderer.update_drawable_size(extent);
+        let write_only = layer_renderer
+            .layer()
+            .context("missing layer")?
+            .nextDrawable()
+            .context("missing drawable")?
+            .texture();
+        assert!(!write_only.usage().contains(MTLTextureUsage::ShaderRead));
+        assert!(write_only.usage().contains(MTLTextureUsage::RenderTarget));
+
+        let mut linear_scene = make_quad_scene(&[(0., 0., 16., 16., gpui::red())]);
+        insert_shaded_backdrop(
+            &mut renderer,
+            &mut linear_scene,
+            [0., 0., 16., 16.],
+            BackdropBlur {
+                sigma: 2.,
+                linear: true,
+            },
+            "backdrop_test_fragment",
+        )?;
+        linear_scene.finish();
+        renderer.render_scene_to_image(&linear_scene, extent)?;
+        let wrong_format = renderer
+            .custom
+            .blur_targets
+            .iter()
+            .find(|target| target.texture.pixelFormat() == MTLPixelFormat::BGRA8Unorm_sRGB)
+            .context("missing sRGB blur target")?
+            .texture
+            .clone();
+        assert!(wrong_format.usage().contains(MTLTextureUsage::ShaderRead));
+        assert!(wrong_format.usage().contains(MTLTextureUsage::RenderTarget));
+
+        for sigma in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 513.0] {
+            assert!(renderer.blur(&valid, sigma).is_err(), "sigma {sigma}");
+            assert!(renderer.offscreen.is_none());
+        }
+        assert!(renderer.blur(&write_only, 2.0).is_err());
+        assert!(renderer.blur(&write_only, 10.0).is_err());
+        assert!(renderer.blur(&read_only, 2.0).is_err());
+        assert!(renderer.blur(&wrong_format, 2.0).is_err());
+        assert!(
+            renderer
+                .encode_offscreen(&Scene::default(), &read_only)
+                .is_err()
+        );
+        assert!(
+            renderer
+                .encode_offscreen(&Scene::default(), &wrong_format)
+                .is_err()
+        );
+        assert!(renderer.offscreen.is_none());
+
+        // Zero sigma returns the source unchanged without creating an offscreen command buffer.
+        let unchanged = renderer.blur(&valid, 0.0)?;
+        assert!(ptr::eq(&*unchanged, &*valid));
+        assert!(renderer.offscreen.is_none());
+
+        // Downsampled blur only reads `source`, so a ShaderRead-only source succeeds cleanly.
+        let downsampled = renderer.blur(&read_only, 10.0)?;
+        assert!(!ptr::eq(&*downsampled, &*read_only));
+        assert!(renderer.offscreen.is_some());
+        renderer.render_scene_to_image(&Scene::default(), extent)?;
         Ok(())
     }
 }

@@ -1,0 +1,1 @@
+gpui_renderer_metal: Retire main-frame and offscreen GPU resources when a shared Metal command buffer fails mid-encoding, clear stale drawable damage when switching `framebufferOnly` off, and validate custom pass bounds, blur sigma, and offscreen texture usage before encoding.

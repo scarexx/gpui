@@ -22,7 +22,7 @@ pub(super) struct Cache {
 }
 
 pub(super) struct BlurTarget {
-    texture: Texture,
+    pub(super) texture: Texture,
     used: u64,
     busy: bool,
 }
@@ -81,12 +81,20 @@ impl MetalRenderer {
     /// The passes share one command buffer with the next frame, because every
     /// command buffer in flight holds almost 2 MB of driver memory.
     pub fn encode_offscreen(&mut self, scene: &Scene, texture: &Texture) -> Result<()> {
+        let width = i32::try_from(texture.width()).context("offscreen target width overflow")?;
+        let height = i32::try_from(texture.height()).context("offscreen target height overflow")?;
+        let extent = size(DevicePixels(width), DevicePixels(height));
+        gpui::validate_render_target_size(extent, crate::metal_atlas::MAX_TEXTURE_SIZE.width)?;
+        anyhow::ensure!(
+            texture.usage().contains(MTLTextureUsage::RenderTarget),
+            "offscreen target cannot be rendered to"
+        );
+        anyhow::ensure!(
+            texture.pixelFormat() == MTLPixelFormat::BGRA8Unorm,
+            "offscreen target must use BGRA8Unorm"
+        );
         objc2::rc::autoreleasepool(|_| {
             let command_buffer = self.offscreen_command_buffer()?;
-            let extent = size(
-                DevicePixels(texture.width() as i32),
-                DevicePixels(texture.height() as i32),
-            );
             self.encode_scene(scene, texture, extent, &command_buffer)
         })
     }
@@ -141,10 +149,7 @@ impl MetalRenderer {
         blur: BackdropBlur,
         input: Option<Texture>,
     ) -> Result<()> {
-        anyhow::ensure!(
-            blur.sigma.is_finite() && (0.0..=512.).contains(&blur.sigma),
-            "invalid blur"
-        );
+        validate_blur_sigma(blur.sigma)?;
         self.paint_pass(scene, pass, [None, input], Some(blur))
     }
 
@@ -171,6 +176,17 @@ impl MetalRenderer {
         anyhow::ensure!(
             (1..1024).contains(&pass.uniforms.len()) && pass.vertices.len() < 1024,
             "invalid inline data"
+        );
+        anyhow::ensure!(
+            bounds_are_finite(pass.bounds),
+            "custom pass bounds must be finite"
+        );
+        anyhow::ensure!(
+            inputs
+                .iter()
+                .flatten()
+                .all(|texture| texture.usage().contains(MTLTextureUsage::ShaderRead)),
+            "custom pass input texture cannot be sampled"
         );
         let cache = &mut self.custom;
         // Compare the short entry point names first instead of hashing the entire shader on every draw.
@@ -259,12 +275,45 @@ fn samples(item: &PaintCustom, other: &PaintCustom) -> bool {
     drawn.is_some_and(|drawn| item.bounds.intersects(&drawn))
 }
 
+fn validate_blur_sigma(sigma: f32) -> Result<()> {
+    anyhow::ensure!(
+        sigma.is_finite() && (0.0..=512.).contains(&sigma),
+        "invalid blur"
+    );
+    Ok(())
+}
+
+fn blur_downsample_factor(sigma: f32) -> f32 {
+    let mut factor = 1.;
+    while factor < 16. && sigma / (factor * 2.) >= REDUCED_SIGMA {
+        factor *= 2.;
+    }
+    factor
+}
+
+fn bounds_are_finite(bounds: Bounds<ScaledPixels>) -> bool {
+    bounds.origin.x.0.is_finite()
+        && bounds.origin.y.0.is_finite()
+        && bounds.size.width.0.is_finite()
+        && bounds.size.height.0.is_finite()
+}
+
+fn bounds_has_nan(bounds: Bounds<ScaledPixels>) -> bool {
+    bounds.origin.x.0.is_nan()
+        || bounds.origin.y.0.is_nan()
+        || bounds.size.width.0.is_nan()
+        || bounds.size.height.0.is_nan()
+}
+
 fn scissor(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
     width: u32,
     height: u32,
 ) -> Option<[u32; 4]> {
+    if bounds_has_nan(bounds) || bounds_has_nan(content_mask.bounds) {
+        return None;
+    }
     let clip = bounds.intersect(&content_mask.bounds);
     let x = clip.origin.x.0.round() as u32;
     let y = clip.origin.y.0.round() as u32;
@@ -338,7 +387,7 @@ impl MetalRenderer {
         else {
             return Ok(None);
         };
-        if target.isFramebufferOnly() {
+        if target.isFramebufferOnly() || !target.usage().contains(MTLTextureUsage::ShaderRead) {
             return Ok(None);
         }
         let reach = (backdrop.blur.sigma * BLUR_REACH).ceil() as u32;
@@ -358,6 +407,31 @@ impl MetalRenderer {
     /// the next frame, in its command buffer. Returns `source` itself if the
     /// blur is too small to work on a reduced copy.
     pub fn blur(&mut self, source: &Texture, sigma: f32) -> Result<Texture> {
+        validate_blur_sigma(sigma)?;
+        let width = i32::try_from(source.width()).context("blur source width overflow")?;
+        let height = i32::try_from(source.height()).context("blur source height overflow")?;
+        gpui::validate_render_target_size(
+            size(DevicePixels(width), DevicePixels(height)),
+            crate::metal_atlas::MAX_TEXTURE_SIZE.width,
+        )?;
+        anyhow::ensure!(
+            source.usage().contains(MTLTextureUsage::ShaderRead),
+            "blur source cannot be sampled"
+        );
+        if sigma == 0. {
+            return Ok(source.retain());
+        }
+        let in_place = blur_downsample_factor(sigma) == 1.;
+        if in_place {
+            anyhow::ensure!(
+                source.usage().contains(MTLTextureUsage::RenderTarget),
+                "in-place blur source cannot be rendered to"
+            );
+            anyhow::ensure!(
+                source.pixelFormat() == MTLPixelFormat::BGRA8Unorm,
+                "in-place blur source must use BGRA8Unorm"
+            );
+        }
         objc2::rc::autoreleasepool(|_| {
             let command_buffer = self.offscreen_command_buffer()?;
             let area = [0., 0., source.width() as f32, source.height() as f32];
@@ -365,9 +439,16 @@ impl MetalRenderer {
                 sigma,
                 linear: false,
             };
-            let texture = self.encode_blur(&command_buffer, source, area, blur, true)?;
-            self.custom.blur_targets.retain(|target| !target.busy);
-            Ok(texture)
+            match self.encode_blur(&command_buffer, source, area, blur, true) {
+                Ok(texture) => {
+                    self.custom.blur_targets.retain(|target| !target.busy);
+                    Ok(texture)
+                }
+                Err(error) => {
+                    self.end_backdrops();
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -439,10 +520,7 @@ impl MetalRenderer {
             });
         }
         let sampler = self.linear_sampler()?;
-        let mut factor = 1.;
-        while factor < 16. && sigma / (factor * 2.) >= REDUCED_SIGMA {
-            factor *= 2.;
-        }
+        let factor = blur_downsample_factor(sigma);
         let width = (area[2] / factor).ceil().max(1.) as usize;
         let height = (area[3] / factor).ceil().max(1.) as usize;
         let in_place = overwrites_source && factor == 1.;
