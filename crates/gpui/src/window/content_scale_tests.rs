@@ -522,3 +522,70 @@ fn popups_stay_at_their_anchor_in_scaled_content(cx: &mut TestAppContext) {
     assert_eq!(requested.anchor_rect, on_display);
     assert_eq!(requested.offset, point(px(0.), px(5.)));
 }
+
+#[gpui::test]
+fn set_min_size_uses_display_pixels_and_grows_only_windowed_resizable_windows(
+    cx: &mut TestAppContext,
+) {
+    let mut scaled = open_scaled(cx, Empty);
+    let platform_window = scaled.platform_window();
+    let initial_min = size(px(900.), px(500.));
+    scaled.update(|window, _| window.set_min_size(Some(initial_min)));
+    scaled.run_until_parked();
+    assert_eq!(platform_window.min_size(), Some(initial_min));
+    scaled.update(|window, _| {
+        assert_eq!(window.bounds().size, size(px(900.), px(600.)));
+        assert_eq!(window.viewport_size(), size(px(720.), px(480.)));
+    });
+
+    let smaller_min = size(px(400.), px(300.));
+    scaled.update(|window, _| window.set_min_size(Some(smaller_min)));
+    scaled.run_until_parked();
+    assert_eq!(platform_window.min_size(), Some(smaller_min));
+    assert_eq!(
+        scaled.update(|window, _| window.bounds().size),
+        size(px(900.), px(600.))
+    );
+
+    scaled.update(|window, _| window.set_min_size(None));
+    scaled.run_until_parked();
+    assert_eq!(platform_window.min_size(), None);
+    assert_eq!(
+        scaled.update(|window, _| window.bounds().size),
+        size(px(900.), px(600.))
+    );
+    drop(scaled);
+
+    let small = Bounds::new(Point::default(), size(px(300.), px(200.)));
+    let larger = size(px(500.), px(400.));
+    for (window_bounds, is_resizable) in [
+        (WindowBounds::Windowed(small), false),
+        (WindowBounds::Maximized(small), true),
+        (WindowBounds::Fullscreen(small), true),
+    ] {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(window_bounds),
+                    is_resizable,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
+        });
+        cx.run_until_parked();
+        let window = window.now_or_never().unwrap().unwrap();
+        window
+            .update(cx, |_, window, _| window.set_min_size(Some(larger)))
+            .unwrap();
+        cx.run_until_parked();
+        let platform_window = cx.platform().expect_window(window.into());
+        assert_eq!(platform_window.min_size(), Some(larger));
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.bounds().size)
+                .unwrap(),
+            small.size
+        );
+    }
+}

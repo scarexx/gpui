@@ -1742,6 +1742,25 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        // AppKit may call the window back, which takes the lock again.
+        let native_window = {
+            let this = self.0.lock();
+            if this.closed.load(Ordering::Acquire) {
+                return;
+            }
+            this.native_window
+        };
+        let size = size.map_or(NSSize::new(0., 0.), |size| NSSize {
+            width: size.width.to_f64(),
+            height: size.height.to_f64(),
+        });
+        // SAFETY: `native_window` is a live `NSWindow` on the main thread.
+        unsafe {
+            let _: () = msg_send![native_window, setContentMinSize: size];
+        }
+    }
+
     fn merge_all_windows(&self) {
         let native_window = self.0.lock().native_window;
         extern "C" fn merge_windows_async(context: *mut std::ffi::c_void) {

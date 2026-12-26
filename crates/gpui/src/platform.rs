@@ -1674,6 +1674,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
             bounds.size.height - (frame.height - content.height),
         ));
     }
+    /// Sets the window's minimum content size in display pixels, like
+    /// [`WindowOptions::window_min_size`], or removes the limit with `None`.
+    fn set_min_size(&mut self, _size: Option<Size<Pixels>>) {}
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;

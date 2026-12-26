@@ -4519,6 +4519,26 @@ impl Window {
         self.platform_window.set_bounds(bounds, display_id);
     }
 
+    /// Sets the window's minimum content size in display pixels, like
+    /// [`WindowOptions::window_min_size`], or removes the limit with `None`.
+    ///
+    /// If the window is resizable and smaller than the new minimum while
+    /// neither maximized nor fullscreen, this requests a resize to meet it.
+    pub fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.platform_window.set_min_size(size);
+        if let Some(min_size) = size
+            && self.is_resizable
+            && !self.is_fullscreen()
+            && !self.platform_window.is_maximized()
+        {
+            let current = self.platform_window.content_size();
+            let grown = current.max(&min_size);
+            if grown != current {
+                self.platform_window.resize(grown);
+            }
+        }
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
@@ -4807,9 +4827,9 @@ impl Window {
     ///
     /// The content is laid out in a [`Self::viewport_size`] that is smaller by this scale.
     /// Everything in window coordinates is in the scaled pixels of the content: elements, the
-    /// positions of events, insets, and the size [`Self::resize`] takes. [`Self::bounds`] and
-    /// [`Self::set_bounds`] stay in the pixels of the display, and so do the bounds and the
-    /// minimum size in [`WindowOptions`].
+    /// positions of events, insets, and the size [`Self::resize`] takes. [`Self::bounds`],
+    /// [`Self::set_bounds`] and [`Self::set_min_size`] stay in the pixels of the display, and so
+    /// do the bounds and the minimum size in [`WindowOptions`].
     ///
     /// The scale is for this window only: a popup keeps its place at its anchor, but is shown
     /// at its own scale. Set the input region, the exclusive zone, the client corner radii and

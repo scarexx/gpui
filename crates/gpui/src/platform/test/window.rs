@@ -38,6 +38,8 @@ pub(super) struct TestWindowState {
     input_region: Option<Vec<Bounds<Pixels>>>,
     #[cfg(test)]
     client_inset: Option<Pixels>,
+    #[cfg(test)]
+    min_size: Option<Size<Pixels>>,
     #[cfg(all(
         test,
         any(target_os = "linux", target_os = "freebsd"),
@@ -188,6 +190,8 @@ impl TestWindow {
             input_region: None,
             #[cfg(test)]
             client_inset: None,
+            #[cfg(test)]
+            min_size: params.window_min_size,
             #[cfg(all(
                 test,
                 any(target_os = "linux", target_os = "freebsd"),
@@ -763,6 +767,11 @@ impl PlatformWindow for TestWindow {
     #[cfg(test)]
     fn set_client_inset(&self, inset: Pixels) {
         self.0.lock().client_inset = Some(inset);
+    }
+
+    #[cfg(test)]
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.0.lock().min_size = size;
     }
 
     fn supports_backdrop_effects(&self) -> bool {

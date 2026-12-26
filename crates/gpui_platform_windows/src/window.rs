@@ -163,7 +163,7 @@ impl std::ops::Deref for WindowsWindow {
 struct WindowsWindowState {
     frame: Cell<Bounds<DevicePixels>>,
     client_size: Cell<Size<DevicePixels>>,
-    min_size: Option<Size<Pixels>>,
+    min_size: Cell<Option<Size<Pixels>>>,
     restore: Cell<Option<Restore>>,
     border_offset: WindowBorderOffset,
     window_theme: RefCell<Option<Owned<HTHEME>>>,
@@ -296,7 +296,7 @@ impl WindowsWindowState {
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             buffer_release: RefCell::default(),
-            min_size,
+            min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             pressed_key_names: RefCell::default(),
@@ -687,7 +687,7 @@ impl WindowsWindowInner {
             .window_rect_for_frame(frame, thickness);
         if self.is_resizable
             && !self.state.is_maximized()
-            && let Some(minimum) = self.state.min_size
+            && let Some(minimum) = self.state.min_size.get()
         {
             let minimum = minimum.to_device_pixels(self.state.scale_factor.get());
             let border = &self.state.border_offset;
@@ -1449,6 +1449,10 @@ impl PlatformWindow for WindowsWindow {
                 this.state.sync_after_placement();
             })
             .detach();
+    }
+
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.state.min_size.set(size);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -8689,6 +8693,83 @@ pub(crate) mod tests {
         assert_eq!(bounds.origin, control_bounds.origin);
         assert_eq!(bounds.size.height, control_bounds.size.height);
         assert!(viewport.height >= minimum.height);
+        Ok(())
+    }
+
+    #[test]
+    fn set_min_size_updates_and_clears_min_track_size() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, TitlebarOptions, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, SendMessageW, WM_GETMINMAXINFO};
+
+        let sentinel = (123, 45);
+        let query_min_track = move |hwnd| {
+            let mut info = MINMAXINFO {
+                ptMinTrackSize: super::POINT {
+                    x: sentinel.0,
+                    y: sentinel.1,
+                },
+                ..Default::default()
+            };
+            // SAFETY: The hidden HWND belongs to this UI thread and `info` outlives the call.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_GETMINMAXINFO,
+                    Some(super::WPARAM(0)),
+                    Some(super::LPARAM(&mut info as *mut MINMAXINFO as isize)),
+                );
+            }
+            (info.ptMinTrackSize.x, info.ptMinTrackSize.y)
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            Some(TitlebarOptions::default()),
+            async move |cx, hwnd, initial| -> anyhow::Result<()> {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let expected = |minimum: gpui::Size<gpui::Pixels>| {
+                    let scale = inner.state.scale_factor.get();
+                    let minimum = minimum.to_device_pixels(scale);
+                    (
+                        minimum.width.0 + inner.state.border_offset.width_offset.get(),
+                        minimum.height.0 + inner.state.border_offset.height_offset.get(),
+                    )
+                };
+
+                assert_eq!(query_min_track(hwnd), sentinel);
+
+                let opening = size(px(720.), px(560.));
+                cx.update(|window, _| window.set_min_size(Some(opening)))?;
+                assert_eq!(query_min_track(hwnd), expected(opening));
+
+                let conference = size(px(380.), px(380.));
+                cx.update(|window, _| window.set_min_size(Some(conference)))?;
+                assert_eq!(query_min_track(hwnd), expected(conference));
+
+                cx.update(|window, _| window.set_min_size(None))?;
+                assert_eq!(query_min_track(hwnd), sentinel);
+
+                let fixed = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(initial)),
+                            is_resizable: false,
+                            focus: false,
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let fixed_hwnd = fixed.update(cx, |_, window, _| window_hwnd(window))?;
+                fixed.update(cx, |_, window, _| window.set_min_size(Some(opening)))?;
+                assert_eq!(query_min_track(fixed_hwnd), sentinel);
+                Ok(())
+            },
+        )??;
         Ok(())
     }
 

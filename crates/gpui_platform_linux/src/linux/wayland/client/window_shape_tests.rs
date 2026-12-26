@@ -467,6 +467,108 @@ fn the_minimum_size_leaves_out_the_shadow() {
 }
 
 #[test]
+fn set_min_size_updates_clears_and_commits_toplevel_limits() {
+    use wayland_client::protocol::wl_surface;
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let mut client = Client::connect(&[]);
+    let bounds = Bounds::new(Point::default(), size(px(800.), px(600.)));
+    let params = WindowParams {
+        window_bounds: WindowBounds::Windowed(bounds),
+        titlebar: None,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        app_owns_titlebar_drag: false,
+        is_resizable: true,
+        is_minimizable: true,
+        focus: true,
+        show: true,
+        icon: None,
+        display_id: None,
+        app_id: None,
+        window_min_size: Some(size(px(720.), px(560.))),
+    };
+    let handle = WindowHandle::<Empty>::new(1.into());
+    let Ok(mut window) = client.connection.open_window(handle.into(), params) else {
+        return;
+    };
+    let surface = client.last_surface();
+    let xdg_surface = client.last_xdg_surface();
+    let toplevel = client.last_request(xdg_surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    let set_min = xdg_toplevel::REQ_SET_MIN_SIZE_OPCODE;
+    let commit = wl_surface::REQ_COMMIT_OPCODE;
+
+    window.set_client_inset(px(10.));
+    assert_eq!(client.last_request(toplevel, set_min), [700, 540]);
+
+    let commits = client.requests(surface, commit).len();
+    window.set_min_size(Some(size(px(380.), px(380.))));
+    assert_eq!(client.last_request(toplevel, set_min), [360, 360]);
+    assert_eq!(client.requests(surface, commit).len(), commits + 1);
+
+    let commits = client.requests(surface, commit).len();
+    window.set_min_size(None);
+    assert_eq!(client.last_request(toplevel, set_min), [0, 0]);
+    assert_eq!(client.requests(surface, commit).len(), commits + 1);
+
+    window.set_client_inset(px(0.));
+    assert_eq!(client.last_request(toplevel, set_min), [0, 0]);
+
+    const MAXIMIZED: u32 = 1;
+    client.emit(
+        toplevel,
+        xdg_toplevel::EVT_CONFIGURE_OPCODE,
+        &[0, 0, 4, MAXIMIZED],
+    );
+    client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+    let min_count = client.requests(toplevel, set_min).len();
+    let commits = client.requests(surface, commit).len();
+    window.set_min_size(Some(size(px(420.), px(320.))));
+    assert_eq!(client.requests(toplevel, set_min).len(), min_count);
+    assert_eq!(client.requests(surface, commit).len(), commits);
+
+    client.emit(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[0, 0, 0]);
+    client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[2]);
+    assert_eq!(client.last_request(toplevel, set_min), [420, 320]);
+}
+
+#[test]
+fn set_min_size_leaves_a_non_resizable_window_with_its_fixed_limits() {
+    use wayland_client::protocol::wl_surface;
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let mut client = Client::connect(&[]);
+    client.is_resizable = false;
+    let Some(mut window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+        return;
+    };
+    let surface = client.last_surface();
+    let xdg_surface = client.last_xdg_surface();
+    let toplevel = client.last_request(xdg_surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    let set_min = xdg_toplevel::REQ_SET_MIN_SIZE_OPCODE;
+    let set_max = xdg_toplevel::REQ_SET_MAX_SIZE_OPCODE;
+    let commit = wl_surface::REQ_COMMIT_OPCODE;
+
+    client.emit(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[0, 0, 0]);
+    client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+    assert_eq!(client.last_request(toplevel, set_min), [800, 600]);
+    assert_eq!(client.last_request(toplevel, set_max), [800, 600]);
+
+    let min_count = client.requests(toplevel, set_min).len();
+    let max_count = client.requests(toplevel, set_max).len();
+    let commits = client.requests(surface, commit).len();
+    window.set_min_size(Some(size(px(380.), px(380.))));
+    window.set_min_size(None);
+    assert_eq!(client.requests(toplevel, set_min).len(), min_count);
+    assert_eq!(client.requests(toplevel, set_max).len(), max_count);
+    assert_eq!(client.requests(surface, commit).len(), commits);
+
+    window.set_client_inset(px(10.));
+    assert_eq!(client.last_request(toplevel, set_min), [780, 580]);
+    assert_eq!(client.last_request(toplevel, set_max), [780, 580]);
+}
+
+#[test]
 fn a_new_buffer_scale_waits_for_the_buffer_drawn_at_it() {
     use gpui::Scene;
     use wayland_client::protocol::{wl_compositor, wl_surface};

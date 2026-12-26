@@ -2249,12 +2249,14 @@ impl X11WindowStatePtr {
     }
 
     fn update_min_size(&self, state: &X11WindowState) -> anyhow::Result<()> {
-        let Some(min_size) = state.min_size else {
+        if state.fixed_size.is_some() {
             return Ok(());
-        };
+        }
         let hints = WmSizeHints::get_normal_hints(&*self.xcb, self.x_window)?.reply()?;
         let mut hints = hints.unwrap_or_default();
-        hints.min_size = Some(min_size_hint(min_size, state.scale_factor));
+        hints.min_size = state
+            .min_size
+            .map(|size| min_size_hint(size, state.scale_factor));
         check_reply(
             || "X11 change of WM_NORMAL_HINTS failed.",
             hints.set_normal_hints(&*self.xcb, self.x_window),
@@ -2581,6 +2583,12 @@ impl PlatformWindow for X11Window {
             return;
         }
         xcb_flush(&self.0.xcb);
+    }
+
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        let mut state = self.0.state.borrow_mut();
+        state.min_size = size;
+        self.0.update_min_size(&state).log_err();
     }
 
     fn scale_factor(&self) -> f32 {
@@ -3654,6 +3662,86 @@ mod tests {
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_set_min_size_updates_and_clears_normal_hints() {
+        const P_MIN_SIZE: u32 = 1 << 4;
+
+        let read_hints = |state: &X11WindowStatePtr| {
+            let hints = WmSizeHints::get_normal_hints(&*state.xcb, state.x_window)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .unwrap();
+            let reply = state
+                .xcb
+                .get_property(
+                    false,
+                    state.x_window,
+                    xproto::AtomEnum::WM_NORMAL_HINTS,
+                    xproto::AtomEnum::WM_SIZE_HINTS,
+                    0,
+                    1,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            let flags = reply.value32().unwrap().next().unwrap();
+            (hints, flags)
+        };
+
+        let opening = size(px(720.), px(560.));
+        let (mut window, state) = x11_window_with(|params| {
+            params.window_min_size = Some(opening);
+        });
+        let scale = window.scale_factor();
+        let (hints, flags) = read_hints(&state);
+        assert_eq!(hints.min_size, Some(min_size_hint(opening, scale)));
+        assert_ne!(flags & P_MIN_SIZE, 0);
+
+        let conference = size(px(380.), px(380.));
+        Rc::get_mut(&mut window)
+            .unwrap()
+            .set_min_size(Some(conference));
+        let (hints, flags) = read_hints(&state);
+        assert_eq!(hints.min_size, Some(min_size_hint(conference, scale)));
+        assert_ne!(flags & P_MIN_SIZE, 0);
+
+        state.set_scale_factor(2.);
+        let (hints, _) = read_hints(&state);
+        assert_eq!(hints.min_size, Some(min_size_hint(conference, 2.)));
+
+        Rc::get_mut(&mut window).unwrap().set_min_size(None);
+        let (hints, flags) = read_hints(&state);
+        assert_eq!(hints.min_size, None);
+        assert_eq!(flags & P_MIN_SIZE, 0);
+        assert!(hints.max_size.is_some());
+
+        state.set_scale_factor(1.);
+        let (hints, flags) = read_hints(&state);
+        assert_eq!(hints.min_size, None);
+        assert_eq!(flags & P_MIN_SIZE, 0);
+        drop((window, state));
+
+        let (mut fixed, fixed_state) = x11_window_with(|params| {
+            params.is_resizable = false;
+        });
+        let (before, _) = read_hints(&fixed_state);
+        assert!(before.min_size.is_some() && before.min_size == before.max_size);
+        Rc::get_mut(&mut fixed).unwrap().set_min_size(Some(opening));
+        let (after_set, _) = read_hints(&fixed_state);
+        assert_eq!(
+            (after_set.min_size, after_set.max_size),
+            (before.min_size, before.max_size)
+        );
+        Rc::get_mut(&mut fixed).unwrap().set_min_size(None);
+        let (after_clear, _) = read_hints(&fixed_state);
+        assert_eq!(
+            (after_clear.min_size, after_clear.max_size),
+            (before.min_size, before.max_size)
+        );
     }
 
     #[test]

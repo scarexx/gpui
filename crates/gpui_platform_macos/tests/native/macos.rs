@@ -391,6 +391,39 @@ async fn a_window_opens_with_at_least_its_minimum_size(cx: &mut AsyncApp) {
 }
 
 #[test]
+async fn set_min_size_updates_and_clears_content_min_size(cx: &mut AsyncApp) {
+    let handle = cx
+        .open_window(crate::desktop::window_options(), |_, cx| {
+            cx.new(|_| EmptyView)
+        })
+        .await
+        .unwrap();
+    let content_min_size = |window: &Window| {
+        let native = native_view(window).window().unwrap();
+        // SAFETY: `native` is this open window's `NSWindow` on the main thread.
+        let min = unsafe { native.contentMinSize() };
+        size(px(min.width as f32), px(min.height as f32))
+    };
+
+    handle
+        .update(cx, |_, window, _| {
+            let default_min = content_min_size(window);
+
+            let opening = size(px(720.), px(560.));
+            window.set_min_size(Some(opening));
+            assert_eq!(content_min_size(window), opening);
+
+            let conference = size(px(380.), px(380.));
+            window.set_min_size(Some(conference));
+            assert_eq!(content_min_size(window), conference);
+
+            window.set_min_size(None);
+            assert_eq!(content_min_size(window), default_min);
+        })
+        .unwrap();
+}
+
+#[test]
 async fn the_window_stack_includes_floating_windows(cx: &mut AsyncApp) {
     let mut handles = Vec::new();
     for kind in [WindowKind::Normal, WindowKind::Floating, WindowKind::PopUp] {

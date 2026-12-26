@@ -7,8 +7,8 @@ use crate::{
 };
 #[cfg(test)]
 use crate::{
-    KeyDownEvent, NativeViewId, TextInputConfiguration, TextInputStateChange, WindowAppearance,
-    WindowControlArea, WindowInsets,
+    KeyDownEvent, NativeViewId, Size, TextInputConfiguration, TextInputStateChange,
+    WindowAppearance, WindowControlArea, WindowInsets,
 };
 use std::{path::PathBuf, rc::Rc};
 
@@ -126,6 +126,12 @@ impl TestWindow {
     #[cfg(test)]
     pub(crate) fn client_inset(&self) -> Option<Pixels> {
         self.0.lock().client_inset
+    }
+
+    /// The minimum content size the application last asked for.
+    #[cfg(test)]
+    pub(crate) fn min_size(&self) -> Option<Size<Pixels>> {
+        self.0.lock().min_size
     }
 
     /// The corner radii the application last asked for.

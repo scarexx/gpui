@@ -1038,10 +1038,12 @@ impl WaylandWindowState {
         if let Some(size) = fixed_sizes.get(&self.surface.id()).copied().map(limit) {
             toplevel.set_min_size(size.width, size.height);
             toplevel.set_max_size(size.width, size.height);
-        } else if let WaylandSurfaceState::Xdg(xdg) = &self.surface_state
-            && xdg.min_size != Size::default()
-        {
-            let size = limit(xdg.min_size);
+        } else if let WaylandSurfaceState::Xdg(xdg) = &self.surface_state {
+            let size = if xdg.min_size == Size::default() {
+                Size::default()
+            } else {
+                limit(xdg.min_size)
+            };
             toplevel.set_min_size(size.width, size.height);
         }
     }
@@ -1782,12 +1784,23 @@ impl WaylandWindowStatePtr {
                     {
                         configure.size = state.limited_opening_geometry();
                     }
+                    let saved = if let WaylandSurfaceState::Xdg(xdg) = &state.surface_state
+                        && !state
+                            .globals
+                            .fixed_sizes
+                            .borrow()
+                            .contains_key(&state.surface.id())
+                    {
+                        state.window_bounds.size.max(&xdg.min_size)
+                    } else {
+                        state.window_bounds.size
+                    };
                     // Only xdg sizes describe window geometry excluding client insets.
                     configure.size = configure.windowed_size(
                         state.inset(),
                         was_maximized,
                         was_fullscreen,
-                        state.window_bounds.size,
+                        saved,
                     );
                     if mode_changed || configure.tiling != Tiling::default() || configure.resizing {
                         state.unanswered_resizes.clear();
@@ -2538,6 +2551,30 @@ impl PlatformWindow for WaylandWindow {
                 state_ptr.resize(size);
             })
             .detach();
+    }
+
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        let mut state = self.borrow_mut();
+        let WaylandSurfaceState::Xdg(xdg) = &mut state.surface_state else {
+            return;
+        };
+        xdg.min_size = size
+            .map(|size| {
+                let (width, height) = clamp_wayland_min_size(size);
+                gpui::size(px(width as f32), px(height as f32))
+            })
+            .unwrap_or_default();
+        if state
+            .globals
+            .fixed_sizes
+            .borrow()
+            .contains_key(&state.surface.id())
+            || state.is_maximized_or_fullscreen()
+        {
+            return;
+        }
+        state.limit_size();
+        state.surface.commit();
     }
 
     fn scale_factor(&self) -> f32 {

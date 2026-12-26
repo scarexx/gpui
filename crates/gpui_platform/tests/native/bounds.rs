@@ -275,3 +275,43 @@ async fn disconnected_display_does_not_change_bounds(cx: &mut AsyncApp) {
         before
     );
 }
+
+#[test]
+async fn set_min_size_grows_a_smaller_window_and_allows_shrinking_later(cx: &mut AsyncApp) {
+    let handle = open_window(cx).await;
+    let larger = size(px(480.), px(320.));
+    change_size(
+        handle,
+        larger,
+        Window::viewport_size,
+        |window| window.set_min_size(Some(larger)),
+        cx,
+    )
+    .await;
+
+    let smaller = size(px(320.), px(220.));
+    change_size(
+        handle,
+        smaller,
+        Window::viewport_size,
+        |window| {
+            window.set_min_size(Some(size(px(300.), px(200.))));
+            window.resize(smaller);
+        },
+        cx,
+    )
+    .await;
+
+    let smallest = size(px(260.), px(180.));
+    change_size(
+        handle,
+        smallest,
+        Window::viewport_size,
+        |window| {
+            window.set_min_size(None);
+            window.resize(smallest);
+        },
+        cx,
+    )
+    .await;
+}

@@ -458,6 +458,26 @@ fn a_window_opens_no_smaller_than_its_minimum() {
     assert_eq!(window.bounds().size, size(px(800.), px(600.)));
 }
 
+#[test]
+fn restoring_a_maximized_window_respects_a_new_minimum() {
+    let client = TestClient::connect();
+    let mut window = client.open_window();
+    send_toplevel_configure(&window, 360, 240, &[], 1);
+    assert_eq!(window.bounds().size, size(px(360.), px(240.)));
+
+    let maximized = [xdg_toplevel::State::Maximized];
+    send_toplevel_configure(&window, 1920, 1080, &maximized, 2);
+    window.set_min_size(Some(size(px(480.), px(320.))));
+    window.set_min_size(None);
+    send_toplevel_configure(&window, 0, 0, &[], 3);
+    assert_eq!(window.bounds().size, size(px(360.), px(240.)));
+
+    send_toplevel_configure(&window, 1920, 1080, &maximized, 4);
+    window.set_min_size(Some(size(px(480.), px(320.))));
+    send_toplevel_configure(&window, 0, 0, &[], 5);
+    assert_eq!(window.bounds().size, size(px(480.), px(320.)));
+}
+
 fn send_toplevel_configure(
     window: &WaylandWindow,
     width: i32,
