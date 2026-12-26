@@ -2593,6 +2593,84 @@ fn a_reentrant_paint_during_app_update_keeps_active_ime_composition() -> anyhow:
     Ok(())
 }
 
+#[test]
+fn unchanged_ime_caret_rect_skips_redundant_imm_updates_until_invalidated() -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::Input::Ime::{
+        CFS_POINT, COMPOSITIONFORM, ImmGetCompositionWindow, ImmGetContext, ImmReleaseContext,
+        ImmSetCompositionWindow,
+    };
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |_, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let window = ManuallyDrop::new(WindowsWindow {
+                inner: inner.clone(),
+            });
+            let read_pos = || {
+                let mut form = COMPOSITIONFORM::default();
+                // SAFETY: `hwnd` is this live test window and `form` is writable.
+                unsafe {
+                    let ctx = ImmGetContext(hwnd);
+                    let ok = ImmGetCompositionWindow(ctx, &mut form).as_bool();
+                    assert!(ImmReleaseContext(hwnd, ctx).as_bool());
+                    assert!(ok);
+                }
+                (form.ptCurrentPos.x, form.ptCurrentPos.y)
+            };
+            let write_sentinel = |x, y| {
+                // SAFETY: `hwnd` is this live test window.
+                unsafe {
+                    let ctx = ImmGetContext(hwnd);
+                    let form = COMPOSITIONFORM {
+                        dwStyle: CFS_POINT,
+                        ptCurrentPos: POINT { x, y },
+                        ..Default::default()
+                    };
+                    assert!(ImmSetCompositionWindow(ctx, &form).as_bool());
+                    assert!(ImmReleaseContext(hwnd, ctx).as_bool());
+                }
+            };
+
+            let caret_a = RECT {
+                left: 40,
+                top: 80,
+                right: 41,
+                bottom: 96,
+            };
+            inner.update_ime_position(hwnd, caret_a);
+            assert_eq!(read_pos(), (40, 80));
+
+            // Overwrite IMM32 directly with a sentinel; calling `update_ime_position` with the
+            // identical rounded RECT must skip the redundant IMM32 update.
+            write_sentinel(777, 888);
+            inner.update_ime_position(hwnd, caret_a);
+            assert_eq!(read_pos(), (777, 888));
+
+            // Moving the caret by 1 px must update IMM32 immediately.
+            let caret_b = RECT {
+                left: 41,
+                top: 80,
+                right: 42,
+                bottom: 96,
+            };
+            inner.update_ime_position(hwnd, caret_b);
+            assert_eq!(read_pos(), (41, 80));
+
+            // Focus loss invalidates the cache so the same RECT is sent again when focus returns.
+            write_sentinel(555, 666);
+            window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
+            inner.update_ime_position(hwnd, caret_b);
+            assert_eq!(read_pos(), (41, 80));
+        },
+    )?;
+    Ok(())
+}
+
 /// Drags `global` over the window, then drops it there or leaves, depending on `drop`.
 /// Returns the effect that each step answered and the input events that the window got.
 fn drag_over_window(

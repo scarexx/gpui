@@ -185,6 +185,7 @@ struct WindowsWindowState {
     ime_composing: Cell<bool>,
     ime_cancelling: Cell<bool>,
     ime_focus: Cell<Option<FocusId>>,
+    last_ime_caret: Cell<Option<RECT>>,
     pending_surrogate: Cell<Option<u16>>,
     /// The message loop has already offered the key that it dispatches now.
     key_was_offered: Cell<bool>,
@@ -305,6 +306,7 @@ impl WindowsWindowState {
             ime_composing: Cell::new(false),
             ime_cancelling: Cell::new(false),
             ime_focus: Cell::new(None),
+            last_ime_caret: Cell::new(None),
             pending_surrogate: Cell::new(pending_surrogate),
             key_was_offered: Cell::new(false),
             client_button_keys: Cell::new(None),
@@ -1490,6 +1492,7 @@ impl PlatformWindow for WindowsWindow {
 
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         if matches!(change, gpui::TextInputStateChange::FocusLost) {
+            self.inner.state.last_ime_caret.set(None);
             self.inner.cancel_ime_composition(self.inner.hwnd);
         }
         self.inner.touch_keyboard_follows_focus(change);
@@ -3447,6 +3450,66 @@ pub(crate) mod tests {
                 let needs_vsync =
                     vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
                 anyhow::ensure!(!needs_vsync);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_cloaked_window_polls_at_cover_cadence_without_vsync() -> anyhow::Result<()> {
+        use crate::vsync_worker::VsyncWorker;
+        use crate::window::cover::COVER_CHECK_INTERVAL;
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let cloak: u32 = 1;
+                // SAFETY: The test owns this live HWND on the calling thread and passes a u32 BOOL.
+                unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAK,
+                        (&raw const cloak).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )?;
+                }
+
+                let test_worker = VsyncWorker::default();
+                let needs_vsync =
+                    vsync.request_frames(&test_worker, None, FrameRequestSource::LocalSchedule);
+                anyhow::ensure!(
+                    !needs_vsync,
+                    "a cloaked window must not keep the vsync thread running DwmFlush"
+                );
+                anyhow::ensure!(
+                    test_worker.idle_check_interval() == COVER_CHECK_INTERVAL,
+                    "a cloaked window must poll at COVER_CHECK_INTERVAL to notice uncloaking"
+                );
+
+                let uncloak: u32 = 0;
+                // SAFETY: Same live HWND on the calling thread.
+                unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAK,
+                        (&raw const uncloak).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )?;
+                }
+                let needs_vsync =
+                    vsync.request_frames(&test_worker, None, FrameRequestSource::LocalSchedule);
+                anyhow::ensure!(
+                    needs_vsync && is_invalidated(hwnd),
+                    "an uncloaked window must immediately invalidate and resume vsync"
+                );
                 Ok(())
             },
         )?

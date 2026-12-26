@@ -1,0 +1,1 @@
+gpui_platform_windows: Poll cloaked windows (such as those on another virtual desktop) at the 200 ms cover-check cadence instead of running `DwmFlush()` at the full monitor refresh rate, and skip redundant IMM32 caret updates when the rounded caret rectangle is unchanged.

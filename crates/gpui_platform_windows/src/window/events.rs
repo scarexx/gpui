@@ -262,7 +262,10 @@ impl WindowsWindowInner {
                 should_suppress_syscommand(wparam, lparam, self.is_movable).then_some(0)
             }
             WM_PASTE => self.handle_paste_msg(),
-            WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+            WM_IME_STARTCOMPOSITION => {
+                self.state.last_ime_caret.set(None);
+                self.handle_ime_position(handle)
+            }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
             WM_IME_REQUEST => self.handle_ime_request(handle, wparam, lparam),
@@ -1054,6 +1057,9 @@ impl WindowsWindowInner {
     }
 
     pub(super) fn update_ime_position(&self, handle: HWND, caret: RECT) {
+        if self.state.last_ime_caret.get() == Some(caret) {
+            return;
+        }
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
@@ -1086,6 +1092,7 @@ impl WindowsWindowInner {
             .log_err()
             .is_some()
             {
+                self.state.last_ime_caret.set(Some(caret));
                 log::trace!(
                     "native caret {} {} {} {}",
                     caret.left,
@@ -1111,12 +1118,16 @@ impl WindowsWindowInner {
             return;
         };
         let refocused = self.state.ime_focus.replace(focus) != focus;
+        if refocused {
+            self.state.last_ime_caret.set(None);
+        }
         if refocused || !marked {
             self.cancel_ime_composition(handle);
         }
         if ime_enabled == self.state.ime_enabled.get() {
             return;
         }
+        self.state.last_ime_caret.set(None);
         self.state.ime_enabled.set(ime_enabled);
         unsafe {
             if ime_enabled {
@@ -1411,6 +1422,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+        self.state.last_ime_caret.set(None);
         let activated = wparam.loword() > 0;
         if !activated {
             self.state.pressed_key_names.borrow_mut().clear();
@@ -1614,6 +1626,7 @@ impl WindowsWindowInner {
         // either way.
         self.handle_size_change();
         self.reconcile_display(handle);
+        self.state.last_ime_caret.set(None);
         if self.state.ime_composing.get() || self.state.ime_enabled.get() {
             self.handle_ime_position(handle);
         }

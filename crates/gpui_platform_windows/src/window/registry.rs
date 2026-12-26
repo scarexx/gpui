@@ -332,9 +332,11 @@ impl VsyncWindows {
 
     /// Invalidate each presentable window that requested a frame or just
     /// became presentable. Return whether any window needs the compositor
-    /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message. The frame of a
-    /// covered window can wait. The worker then scans again soon.
+    /// clock: an invalidated window may request another frame. A visible,
+    /// cloaked window (for example on another virtual desktop) can uncloak
+    /// without a window message, and the frame of a covered window can wait;
+    /// both use the idle cover-check cadence instead of running vsync while
+    /// hidden.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
@@ -389,7 +391,7 @@ impl VsyncWindows {
                 .log_err();
             }
             if !presentable {
-                needs_vsync |= shown;
+                frame_waits |= shown;
                 window.frame_signal.take();
                 continue;
             }
