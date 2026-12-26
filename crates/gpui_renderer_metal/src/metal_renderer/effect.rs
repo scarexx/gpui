@@ -384,9 +384,16 @@ impl Effects {
         self.pool.begin_run();
         self.release_dead_images();
         let mut result = Ok(());
+        // Two effects can share a pixel at an edge even if their bounds don't meet.
+        let pixels = |job: &Job<'_>| {
+            let bounds = job.effect.bounds;
+            Bounds::from_corners(
+                gpui::point(bounds.left().floor(), bounds.top().floor()),
+                gpui::point(bounds.right().ceil(), bounds.bottom().ceil()),
+            )
+        };
         for group in effect_groups(jobs, |job, other| {
-            job.effect.bounds.intersects(&other.effect.bounds)
-                || job.effect.shares_kept_image(other.effect)
+            pixels(job).intersects(&pixels(other)) || job.effect.shares_kept_image(other.effect)
         }) {
             result = self.run_group(device, command_buffer, frame, group);
             // Metal keeps the order of accesses to a texture, so the next group can use them again.
@@ -2000,6 +2007,57 @@ mod tests {
         scene.insert_primitive(effect_primitive(effect));
         let pixels = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
         assert_eq!(bgra(&pixels, 48, 48), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn effects_sharing_a_rounded_edge_pixel_run_in_separate_groups() -> Result<()> {
+        const FULL_INVERT: EffectShader = EffectShader {
+            label: "full_invert",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var frame: texture_2d<f32>;
+                @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                    let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                    return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+                }
+                @fragment fn to_blue(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                    return textureLoad(frame, vec2<i32>(position.xy), 0).gbra;
+                }
+                @fragment fn invert(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                    let color = textureLoad(frame, vec2<i32>(position.xy), 0);
+                    return vec4<f32>(1.0 - color.rgb, color.a);
+                }
+            ",
+        };
+        let rect = |x: f32, width: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(64.)),
+        };
+        let step_effect = |bounds, fragment| BackdropEffect {
+            bounds,
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader: FULL_INVERT,
+                vertex: "vertex",
+                fragment,
+                bindings: vec![EffectBinding::Frame],
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 0..4,
+                area: Some(bounds),
+            }],
+        };
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        scene.insert_primitive(effect_primitive(step_effect(rect(0., 10.4), "to_blue")));
+        scene.insert_primitive(effect_primitive(step_effect(rect(10.6, 10.), "invert")));
+        let pixels = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
+        // Pixel x=10 is scissored into both ([0, 11] and [10, 21]):
+        // red -> blue (to_blue) -> yellow (invert), BGRA = [0, 255, 255, 255].
+        assert_eq!(bgra(&pixels, 10, 32), [0, 255, 255, 255]);
         Ok(())
     }
 
