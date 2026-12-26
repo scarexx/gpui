@@ -61,8 +61,19 @@ impl MetalAtlas {
                 oldest_at_last_reclaim: None,
                 pending_deallocations: Vec::new(),
                 spare_textures: SpareAtlasPool::default(),
+                changed: false,
             }),
         }
+    }
+
+    /// Whether any tile was uploaded or any texture slot was dropped since [`Self::clear_changes`].
+    pub fn changed_since_frame(&self) -> bool {
+        self.state.borrow().backend.changed
+    }
+
+    /// Marks all atlas mutations up to now as reflected in the presented frame.
+    pub(crate) fn clear_changes(&self) {
+        self.state.borrow_mut().backend.changed = false;
     }
 
     /// Metal drops the guard on completion or cancellation, possibly on another thread.
@@ -150,6 +161,7 @@ struct MetalAtlasTextures {
     oldest_at_last_reclaim: Option<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
     spare_textures: SpareAtlasPool<SpareTexture>,
+    changed: bool,
 }
 
 gpui::delegate_platform_atlas!(MetalAtlas, state);
@@ -191,6 +203,7 @@ impl AtlasBackend for MetalAtlasTextures {
         if !texture.shares_pixels {
             texture.upload(tile.bounds.origin, &upload)?;
         }
+        self.changed = true;
         Ok(Some(tile))
     }
 
@@ -211,6 +224,7 @@ impl AtlasBackend for MetalAtlasTextures {
             .texture(tile.texture_id)
             .context("looking up allocated atlas texture")?;
         texture.upload(tile.bounds.origin, &upload)?;
+        self.changed = true;
         Ok(tile)
     }
 
@@ -235,6 +249,7 @@ impl AtlasBackend for MetalAtlasTextures {
             }
             if let Some(texture) = self.storage.remove_slot(id) {
                 self.spare(texture);
+                self.changed = true;
             }
             return;
         }
@@ -1818,6 +1833,84 @@ mod tests {
         let shared_frame = render_with_tile(&mut renderer, shared_tile)?;
         let copied_frame = render_with_tile(&mut renderer, copied_tile)?;
         assert_eq!(shared_frame, copied_frame);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_since_frame_tracks_uploads_shared_images_and_dropped_textures() -> Result<()> {
+        let atlas = create_atlas();
+        assert!(!atlas.changed_since_frame());
+
+        let first = make_image_key(1, 0);
+        let second = make_image_key(2, 0);
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let bytes = vec![255u8; 16 * 16 * 4];
+
+        let tile1 = atlas
+            .get_or_insert_with(first.clone(), &mut || {
+                Ok(Some((small, Cow::Borrowed(bytes.as_slice()))))
+            })?
+            .expect("tile allocated");
+        assert!(atlas.changed_since_frame());
+        atlas.clear_changes();
+        assert!(!atlas.changed_since_frame());
+
+        // Cache hit does not mutate atlas pixels.
+        let cached = atlas
+            .get_or_insert_with(first.clone(), &mut || unreachable!("cached"))?
+            .expect("cached tile");
+        assert_eq!(cached, tile1);
+        assert!(!atlas.changed_since_frame());
+
+        // Failed upload does not mark the atlas changed.
+        assert!(
+            atlas
+                .get_or_insert_with(make_image_key(3, 0), &mut || {
+                    Ok(Some((small, Cow::Borrowed(&[0u8; 4]))))
+                })
+                .is_err()
+        );
+        assert!(!atlas.changed_since_frame());
+
+        let tile2 = atlas
+            .get_or_insert_with(second.clone(), &mut || {
+                Ok(Some((small, Cow::Borrowed(bytes.as_slice()))))
+            })?
+            .expect("second tile allocated");
+        assert_eq!(tile1.texture_id, tile2.texture_id);
+        assert!(atlas.changed_since_frame());
+        atlas.clear_changes();
+
+        // Removing one tile from a still-referenced packed page leaves its texture alive.
+        atlas.remove(&first);
+        assert!(!atlas.changed_since_frame());
+
+        // Removing the last tile drops the texture slot and marks the atlas changed.
+        atlas.remove(&second);
+        assert!(atlas.changed_since_frame());
+        atlas.clear_changes();
+
+        // Shared dedicated image upload marks the atlas changed too.
+        let large = Size {
+            width: DevicePixels(600),
+            height: DevicePixels(600),
+        };
+        let pixels = opaque_pixels(large);
+        let AtlasKey::Image(shared_key) = make_image_key(4, 0) else {
+            unreachable!()
+        };
+        if atlas
+            .share_image(shared_key, large, &pixels, true)?
+            .is_some()
+        {
+            assert!(atlas.changed_since_frame());
+            atlas.clear_changes();
+            atlas.remove(&make_image_key(4, 0));
+            assert!(atlas.changed_since_frame());
+        }
         Ok(())
     }
 

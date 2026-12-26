@@ -992,3 +992,131 @@ async fn a_hidden_window_gives_back_its_buffers(cx: &mut AsyncApp) {
         .await;
     BufferRelease::set_delay(Duration::from_secs(30));
 }
+
+#[test]
+async fn unchanged_frames_skip_metal_presentation(cx: &mut AsyncApp) {
+    use gpui::{
+        AnyWindowHandle, AtlasKey, ContentMask, DevicePixels, DrawOutcome, ImageId, Platform as _,
+        Quad, RenderImageParams, ScaledPixels, Scene, WindowBackgroundAppearance, WindowParams,
+    };
+    use std::borrow::Cow;
+
+    fn scene_with_quad(x: f32) -> Scene {
+        let mut scene = Scene::default();
+        let bounds = Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(0.)),
+            size(ScaledPixels(40.), ScaledPixels(40.)),
+        );
+        scene.insert_primitive(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.finish();
+        scene
+    }
+
+    let handle: AnyWindowHandle = open_window(false, cx).await.into();
+    let platform = gpui_platform_macos::MacPlatform::new(false);
+    let mut window = platform
+        .open_window(
+            handle,
+            WindowParams {
+                window_bounds: WindowBounds::Windowed(Bounds::new(
+                    point(px(120.), px(120.)),
+                    size(px(240.), px(160.)),
+                )),
+                titlebar: None,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                app_owns_titlebar_drag: false,
+                is_resizable: true,
+                is_minimizable: true,
+                focus: false,
+                show: false,
+                icon: None,
+                display_id: None,
+                app_id: None,
+                window_min_size: None,
+                tabbing_identifier: None,
+                use_display_p3: false,
+            },
+        )
+        .unwrap();
+
+    fn present_until_ready(draw: impl Fn() -> DrawOutcome, step: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut outcome = draw();
+        while outcome == DrawOutcome::Deferred && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            outcome = draw();
+        }
+        assert_eq!(outcome, DrawOutcome::Presented, "{step}: draw must present");
+    }
+
+    fn assert_presents_once(window: &dyn gpui::PlatformWindow, scene: &Scene, step: &str) {
+        present_until_ready(|| window.draw_if_changed(scene), step);
+        assert_eq!(
+            window.draw_if_changed(scene),
+            DrawOutcome::Unchanged,
+            "{step}: repeated identical scene must skip presentation"
+        );
+        assert_eq!(
+            window.draw_if_changed(scene),
+            DrawOutcome::Unchanged,
+            "{step}: further identical scene must keep skipping"
+        );
+    }
+
+    let first = scene_with_quad(0.);
+    let moved = scene_with_quad(24.);
+
+    assert_presents_once(window.as_ref(), &first, "initial frame");
+    assert_presents_once(window.as_ref(), &moved, "moved quad");
+    assert_presents_once(window.as_ref(), &first, "restored quad");
+
+    // Forced draw() still presents even when the scene matches, then draw_if_changed skips again.
+    present_until_ready(|| window.draw(&first), "forced draw");
+    assert_eq!(window.draw_if_changed(&first), DrawOutcome::Unchanged);
+
+    // Resizing runs on the foreground queue and invalidates the shown frame.
+    window.resize(size(px(360.), px(240.)));
+    platform.foreground_executor().spawn(async {}).await;
+    assert_eq!(window.content_size(), size(px(360.), px(240.)));
+    assert_presents_once(window.as_ref(), &first, "after resize");
+
+    // Changing transparency invalidates the shown frame.
+    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+    assert_presents_once(window.as_ref(), &first, "after transparency change");
+
+    // Writing to the sprite atlas and removing the texture slot both invalidate the shown frame.
+    let key = AtlasKey::Image(RenderImageParams {
+        image_id: ImageId(901),
+        frame_index: 0,
+    });
+    window
+        .sprite_atlas()
+        .get_or_insert_with(key.clone(), &mut || {
+            Ok(Some((
+                size(DevicePixels(4), DevicePixels(4)),
+                Cow::Borrowed(&[255u8; 4 * 4 * 4]),
+            )))
+        })
+        .unwrap();
+    assert_presents_once(window.as_ref(), &first, "after atlas upload");
+
+    window.sprite_atlas().remove(&key);
+    assert_presents_once(window.as_ref(), &first, "after atlas texture removal");
+
+    // Display link stays paused after skipping unchanged frames on an idle window.
+    let debug = window.debug_state();
+    if debug["frame_source"]["kind"] == "CADisplayLink" {
+        assert_eq!(debug["frame_source"]["paused"], true, "{debug}");
+    }
+
+    drop(window);
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}

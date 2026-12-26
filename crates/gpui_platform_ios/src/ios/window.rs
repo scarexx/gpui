@@ -1007,6 +1007,13 @@ impl PlatformWindow for IosWindow {
         self.visibility.get()
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        if self.renderer.lock().shows(scene) {
+            return gpui::DrawOutcome::Unchanged;
+        }
+        self.draw(scene)
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
         gpui::DrawOutcome::Presented

@@ -5,9 +5,10 @@ use block2::RcBlock;
 use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DamageRect, DevicePixels, INITIAL_INSTANCE_BUFFER_SIZE,
-    InstanceBufferRetention, InstanceScratch, MAX_INSTANCE_BUFFER_SIZE, PaintSurface, PathScratch,
-    PrimitiveBatch, ScaledPixels, Scene, Size, clamp_scissor_bounds, damage_intersects_clipped,
-    for_each_visible_path_tile_run, for_each_visible_run, quad_depth, quad_depth_scale, size,
+    InstanceBufferRetention, InstanceScratch, MAX_INSTANCE_BUFFER_SIZE, PaintSurface, PaintedFrame,
+    PathScratch, PrimitiveBatch, ScaledPixels, Scene, Size, clamp_scissor_bounds,
+    damage_intersects_clipped, for_each_visible_path_tile_run, for_each_visible_run, quad_depth,
+    quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CFType, CGSize};
@@ -19,18 +20,16 @@ use objc2_core_video::{
     kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSProcessInfo, NSRange, NSString};
-#[cfg(any(test, feature = "bench-support"))]
-use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -47,7 +46,10 @@ use std::{
     ptr,
     rc::{Rc, Weak},
     slice,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[cfg(not(feature = "runtime_shaders"))]
@@ -223,6 +225,12 @@ struct MetalPipelines {
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
 }
 
+struct ShownFrame {
+    size: Size<DevicePixels>,
+    contents_scale_bits: u64,
+    painted: PaintedFrame,
+}
+
 pub struct MetalRenderer {
     pub observer: Option<FrameObserver>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -252,6 +260,9 @@ pub struct MetalRenderer {
     partial_instance_scratch: InstanceScratch,
     path_scratch: PathScratch,
     last_drawable_size: Option<Size<DevicePixels>>,
+    shown: Option<ShownFrame>,
+    /// Set by Metal's completion handler when the GPU gave up on a presented frame.
+    frame_failed: Arc<AtomicBool>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -402,6 +413,8 @@ impl MetalRenderer {
             partial_instance_scratch: InstanceScratch::default(),
             path_scratch: PathScratch::default(),
             last_drawable_size: None,
+            shown: None,
+            frame_failed: Arc::default(),
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
             group_targets: GroupTargetPool::default(),
@@ -586,6 +599,7 @@ impl MetalRenderer {
         if self.last_drawable_size != Some(size) {
             self.last_drawable_size = Some(size);
             self.drawable_damage.clear();
+            self.shown = None;
         }
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
@@ -599,6 +613,7 @@ impl MetalRenderer {
         self.depth_textures.clear();
         // A new drawable can have the address of an old one, but not its contents.
         self.drawable_damage.clear();
+        self.shown = None;
         self.effects.release_temporaries();
         self.custom.blur_targets.clear();
         self.custom.blur_targets.shrink_to_fit();
@@ -629,9 +644,35 @@ impl MetalRenderer {
         }
         self.opaque = !transparent;
         self.drawable_damage.clear();
+        self.shown = None;
         if let Some(layer) = &self.layer {
             layer.setOpaque(self.opaque && !self.shows_native_views);
         }
+    }
+
+    /// Whether the layer already shows `scene`, so that presenting it would change nothing.
+    pub fn shows(&self, scene: &Scene) -> bool {
+        let Some(layer) = &self.layer else {
+            return false;
+        };
+        let Some(shown) = &self.shown else {
+            return false;
+        };
+        let layer_size = layer.drawableSize();
+        !self.presents_with_transaction
+            && self.offscreen.is_none()
+            && self.observer.is_none()
+            && !self.frame_failed.load(Ordering::Acquire)
+            && !self.sprite_atlas.changed_since_frame()
+            && layer_size.width == f64::from(shown.size.width.0)
+            && layer_size.height == f64::from(shown.size.height.0)
+            && layer.contentsScale().to_bits() == shown.contents_scale_bits
+            && shown.painted.matches(scene)
+    }
+
+    /// Makes the next frame present even if its scene matches the last one.
+    pub fn forget_shown_frame(&mut self) {
+        self.shown = None;
     }
 
     pub fn destroy(&self) {
@@ -705,6 +746,11 @@ impl MetalRenderer {
         acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
         damage: Option<Bounds<DevicePixels>>,
     ) {
+        let mut shown = self
+            .shown
+            .take()
+            .map(|frame| frame.painted)
+            .unwrap_or_default();
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -776,20 +822,27 @@ impl MetalRenderer {
                 }
             };
 
-        if let Some(observer) = &observer {
-            let completed = observer.clone();
-            let block = RcBlock::new(
-                move |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: Metal passes the live command buffer to its completion handler.
-                    let buffer = unsafe { buffer.as_ref() };
+        self.frame_failed.store(false, Ordering::Release);
+        let failed = self.frame_failed.clone();
+        let completed = observer.clone();
+        let block = RcBlock::new(
+            move |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the live command buffer to its completion handler.
+                let buffer = unsafe { buffer.as_ref() };
+                if buffer.status() == MTLCommandBufferStatus::Error {
+                    failed.store(true, Ordering::Release);
+                }
+                if let Some(completed) = &completed {
                     completed(FrameEvent::Completed {
                         started: buffer.GPUStartTime(),
                         ended: buffer.GPUEndTime(),
                     });
-                },
-            );
-            // SAFETY: Metal copies the block, which owns everything it captures.
-            unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
+                }
+            },
+        );
+        // SAFETY: Metal copies the block, which owns everything it captures.
+        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
+        if let Some(observer) = &observer {
             let presented = observer.clone();
             let block = RcBlock::new(
                 move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
@@ -813,6 +866,14 @@ impl MetalRenderer {
             let _stage = gpui::enter_frame_stage(gpui::FrameStage::Submit);
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
+        }
+        self.sprite_atlas.clear_changes();
+        if shown.record(scene) {
+            self.shown = Some(ShownFrame {
+                size: viewport_size,
+                contents_scale_bits: layer.contentsScale().to_bits(),
+                painted: shown,
+            });
         }
         if let Some(observer) = observer {
             observer(FrameEvent::Encoded {
@@ -5143,6 +5204,187 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         assert!(!ptr::eq(&*downsampled, &*read_only));
         assert!(renderer.offscreen.is_some());
         renderer.render_scene_to_image(&Scene::default(), extent)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shows_tracks_presented_scene_layer_state_atlas_and_outside_content() -> Result<()> {
+        use gpui::PlatformAtlas as _;
+        use std::borrow::Cow;
+
+        let extent = size(DevicePixels(64), DevicePixels(64));
+        let first = make_quad_scene(&[(0., 0., 32., 32., gpui::red())]);
+        let second = make_quad_scene(&[(16., 0., 32., 32., gpui::blue())]);
+
+        // Headless renderers have no presented layer.
+        let mut headless = MetalRenderer::new_headless(Default::default())?;
+        assert!(!headless.shows(&first));
+        headless.render_scene_to_image(&first, extent)?;
+        assert!(!headless.shows(&first));
+
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(extent);
+        assert!(!renderer.shows(&first));
+
+        renderer.draw(&first);
+        assert!(renderer.shows(&first));
+        assert!(!renderer.shows(&second));
+
+        // Presenting a different scene updates what is shown.
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+        assert!(!renderer.shows(&first));
+
+        // Resizing invalidates the shown frame.
+        let resized = size(DevicePixels(80), DevicePixels(64));
+        renderer.update_drawable_size(resized);
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // External layer drawableSize or contentsScale mutations also invalidate shows().
+        let layer = renderer.layer().context("missing layer")?.retain();
+        layer.setDrawableSize(CGSize::new(96., 64.));
+        assert!(!renderer.shows(&second));
+        layer.setDrawableSize(CGSize::new(80., 64.));
+        assert!(renderer.shows(&second));
+        let previous_scale = layer.contentsScale();
+        layer.setContentsScale(previous_scale + 1.0);
+        assert!(!renderer.shows(&second));
+        layer.setContentsScale(previous_scale);
+        assert!(renderer.shows(&second));
+
+        // Transparency changes invalidate shows(), whereas redundant calls preserve it.
+        renderer.update_transparency(false);
+        assert!(renderer.shows(&second));
+        renderer.update_transparency(true);
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // Synchronous transactions and one-shot frame observers always present.
+        renderer.set_presents_with_transaction(true);
+        assert!(!renderer.shows(&second));
+        renderer.set_presents_with_transaction(false);
+        assert!(renderer.shows(&second));
+
+        renderer.observer = Some(Arc::new(|_| {}));
+        assert!(!renderer.shows(&second));
+        renderer.observer = None;
+        assert!(renderer.shows(&second));
+
+        // Atlas uploads invalidate shows(), and render_to_image does not clear that flag.
+        let key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(701),
+            frame_index: 0,
+        });
+        let tile_size = size(DevicePixels(8), DevicePixels(8));
+        let pixels = vec![255u8; 8 * 8 * 4];
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((tile_size, Cow::Borrowed(pixels.as_slice()))))
+            })?;
+        assert!(!renderer.shows(&second));
+        let _ = renderer.render_to_image(&second)?;
+        assert!(
+            !renderer.shows(&second),
+            "offscreen readback must not clear pending atlas changes for window presentation"
+        );
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // Removing the last tile of a texture slot invalidates shows().
+        renderer.sprite_atlas().remove(&key);
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // Pending offscreen command buffers must not be stranded by skipping a frame.
+        let offscreen = renderer.new_scene_texture(size(DevicePixels(16), DevicePixels(16)))?;
+        renderer.encode_offscreen(&first, &offscreen)?;
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // Releasing hidden buffers and explicit invalidation clear the shown frame.
+        renderer.release_buffers();
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+        renderer.forget_shown_frame();
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // A frame that failed on the GPU never reached the screen.
+        renderer.frame_failed.store(true, Ordering::Release);
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // A failed draw clears the shown frame and leaves pending atlas changes intact.
+        renderer.sprite_atlas().get_or_insert_with(key, &mut || {
+            Ok(Some((tile_size, Cow::Borrowed(pixels.as_slice()))))
+        })?;
+        let oversized = oversized_scene_with_group();
+        renderer.draw(&oversized);
+        assert!(!renderer.shows(&oversized));
+        assert!(!renderer.shows(&second));
+        assert!(renderer.sprite_atlas().changed_since_frame());
+        renderer.draw(&second);
+        assert!(renderer.shows(&second));
+
+        // Backdrop effects participate in PaintedFrame matching.
+        let effect_mask = ContentMask {
+            bounds: Bounds::new(Point::default(), size(ScaledPixels(80.), ScaledPixels(64.))),
+        };
+        let mut effect_scene = make_quad_scene(&[(0., 0., 80., 64., gpui::red())]);
+        effect_scene.insert_primitive(gpui::PaintCustom::backdrop_effect(
+            Rc::new(gpui::test_effects::pixel_inversion(
+                [0., 0., 80., 64.],
+                [80, 64],
+            )),
+            effect_mask,
+        ));
+        effect_scene.finish();
+        renderer.draw(&effect_scene);
+        assert!(renderer.shows(&effect_scene));
+
+        let mut moved_effect_scene = make_quad_scene(&[(0., 0., 80., 64., gpui::red())]);
+        moved_effect_scene.insert_primitive(gpui::PaintCustom::backdrop_effect(
+            Rc::new(gpui::test_effects::pixel_inversion(
+                [4., 0., 76., 64.],
+                [80, 64],
+            )),
+            effect_mask,
+        ));
+        moved_effect_scene.finish();
+        assert!(!renderer.shows(&moved_effect_scene));
+
+        // Non-effect custom passes have outside content and never match.
+        let mut custom_scene = Scene::default();
+        let valid_bounds =
+            Bounds::new(Point::default(), size(ScaledPixels(16.), ScaledPixels(16.)));
+        renderer.paint_custom(
+            &mut custom_scene,
+            gpui::CustomPass {
+                source: COPY_SHADER,
+                vertex: "copy_vertex",
+                fragment: "copy_fragment",
+                bounds: valid_bounds,
+                content_mask: ContentMask {
+                    bounds: valid_bounds,
+                },
+                uniforms: &[0.; 4],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            Some(&*offscreen),
+        )?;
+        custom_scene.finish();
+        renderer.draw(&custom_scene);
+        assert!(!renderer.shows(&custom_scene));
         Ok(())
     }
 }

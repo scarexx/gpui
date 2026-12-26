@@ -2393,6 +2393,13 @@ impl PlatformWindow for MacWindow {
         !tabbed_windows.is_null()
     }
 
+    fn draw_if_changed(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
+        if self.0.lock().renderer.shows(scene) {
+            return gpui::DrawOutcome::Unchanged;
+        }
+        self.draw(scene)
+    }
+
     fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         let mut this = self.0.lock();
         if this.buffer_release.is_hidden() {
@@ -2421,7 +2428,10 @@ impl PlatformWindow for MacWindow {
         match acquired {
             Acquired::Drawable(drawable) => this.renderer.draw_with_drawable(scene, Some(drawable)),
             Acquired::Synchronous => this.renderer.draw(scene),
-            Acquired::Failed => log::error!("failed to retrieve next drawable"),
+            Acquired::Failed => {
+                this.renderer.forget_shown_frame();
+                log::error!("failed to retrieve next drawable");
+            }
             Acquired::Pending => unreachable!("deferred above"),
         }
         drop(this);
