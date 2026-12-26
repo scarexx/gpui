@@ -1,4 +1,4 @@
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
@@ -508,6 +508,8 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let _ = CGGlyph::try_from(params.glyph_id.0)
+            .map_err(|_| anyhow::anyhow!("glyph id {} exceeds u16 range", params.glyph_id.0))?;
         Ok(self.raster_bounds(params))
     }
 
@@ -845,21 +847,84 @@ impl AppleTextSystemState {
     }
 }
 
+/// Maximum width or height of a rasterized glyph bitmap in device pixels, matching
+/// `system_symbol`, `gpui_renderer_wgpu`, and `gpui_platform_windows`.
+const MAX_GLYPH_DIM: i32 = 4096;
+
+/// Converts scaled glyph device-pixel bounds, expands by 1 pixel on each side for antialiasing,
+/// and rejects non-finite, inverted, overflowing, or oversized dimensions.
+fn checked_raster_bounds(
+    left: CGFloat,
+    top: CGFloat,
+    right: CGFloat,
+    bottom: CGFloat,
+    subpixel_variant: gpui::Point<u8>,
+) -> Option<Bounds<DevicePixels>> {
+    if !left.is_finite()
+        || !top.is_finite()
+        || !right.is_finite()
+        || !bottom.is_finite()
+        || right < left
+        || bottom < top
+    {
+        return None;
+    }
+    let left = checked_f64_to_i32(left.floor())?.checked_sub(1)?;
+    let top = checked_f64_to_i32(top.floor())?.checked_sub(1)?;
+    let right = checked_f64_to_i32(right.ceil())?.checked_add(1)?;
+    let bottom = checked_f64_to_i32(bottom.ceil())?.checked_add(1)?;
+    let width = right.checked_sub(left)?;
+    let height = bottom.checked_sub(top)?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let pad_x = i32::from(subpixel_variant.x > 0);
+    let pad_y = i32::from(subpixel_variant.y > 0);
+    if width.checked_add(pad_x)? > MAX_GLYPH_DIM || height.checked_add(pad_y)? > MAX_GLYPH_DIM {
+        return None;
+    }
+    left.checked_neg()?;
+    top.checked_add(height)?;
+    Some(Bounds {
+        origin: point(DevicePixels(left), DevicePixels(top)),
+        size: gpui::size(DevicePixels(width), DevicePixels(height)),
+    })
+}
+
+fn checked_f64_to_i32(value: CGFloat) -> Option<i32> {
+    (value.is_finite() && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX))
+        .then_some(value as i32)
+}
+
 impl AppleTextSystem {
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Bounds<DevicePixels> {
+        let font_size = f32::from(params.font_size);
+        if !font_size.is_finite()
+            || font_size <= 0.0
+            || !params.scale_factor.is_finite()
+            || params.scale_factor <= 0.0
+        {
+            return Bounds::default();
+        }
+        let Ok(glyph_id) = CGGlyph::try_from(params.glyph_id.0) else {
+            return Bounds::default();
+        };
         // Optical sizing changes the outline, so measure the font we draw rather
         // than scaling the bounds of the base font.
-        let rect = self.sized_fonts.with(
+        let Some(rect) = self.sized_fonts.try_with(
             params.font_id,
             params.font_size,
-            || self.state.read().fonts[params.font_id.0].font.native_font(),
-            |font| {
-                font.get_bounding_rects_for_glyphs(
-                    kCTFontOrientationDefault,
-                    &[params.glyph_id.0 as CGGlyph],
-                )
+            || {
+                self.state
+                    .read()
+                    .fonts
+                    .get(params.font_id.0)
+                    .map(|loaded| loaded.font.native_font())
             },
-        );
+            |font| font.get_bounding_rects_for_glyphs(kCTFontOrientationDefault, &[glyph_id]),
+        ) else {
+            return Bounds::default();
+        };
         // Color layers can draw ink even when the base glyph has no outline.
         if !params.is_emoji && rect.size.width == 0.0 && rect.size.height == 0.0 {
             return Bounds::default();
@@ -872,17 +937,7 @@ impl AppleTextSystem {
         let top = -(rect.origin.y + rect.size.height) * scale;
         let right = (rect.origin.x + rect.size.width) * scale;
         let bottom = -rect.origin.y * scale;
-        Bounds::from_corners(
-            point(
-                DevicePixels(left.floor() as i32),
-                DevicePixels(top.floor() as i32),
-            ),
-            point(
-                DevicePixels(right.ceil() as i32),
-                DevicePixels(bottom.ceil() as i32),
-            ),
-        )
-        .dilate(DevicePixels(1))
+        checked_raster_bounds(left, top, right, bottom, params.subpixel_variant).unwrap_or_default()
     }
 
     /// Core Text measures only the base glyph of a `COLR` glyph, which its color layers can extend
@@ -891,13 +946,35 @@ impl AppleTextSystem {
         if !params.is_emoji {
             return rect;
         }
-        let font = self.sized_fonts.get(params.font_id, params.font_size, || {
-            self.state.read().fonts[params.font_id.0].font.native_font()
-        });
-        if font.get_font_table(u32::from_be_bytes(*b"COLR")).is_none() {
+        let Some(all) = self.sized_fonts.try_with(
+            params.font_id,
+            params.font_size,
+            || {
+                self.state
+                    .read()
+                    .fonts
+                    .get(params.font_id.0)
+                    .map(|loaded| loaded.font.native_font())
+            },
+            |font| {
+                font.get_font_table(u32::from_be_bytes(*b"COLR"))
+                    .map(|_| font.bounding_box())
+            },
+        ) else {
+            return rect;
+        };
+        let Some(all) = all else {
+            return rect;
+        };
+        if !all.origin.x.is_finite()
+            || !all.origin.y.is_finite()
+            || !all.size.width.is_finite()
+            || !all.size.height.is_finite()
+            || all.size.width < 0.0
+            || all.size.height < 0.0
+        {
             return rect;
         }
-        let all = font.bounding_box();
         let left = rect.origin.x.min(all.origin.x);
         let bottom = rect.origin.y.min(all.origin.y);
         let right = (rect.origin.x + rect.size.width).max(all.origin.x + all.size.width);
@@ -913,118 +990,157 @@ impl AppleTextSystem {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
+        let font_size = f32::from(params.font_size);
+        anyhow::ensure!(
+            font_size.is_finite() && font_size > 0.0,
+            "glyph font size must be finite and positive"
+        );
+        anyhow::ensure!(
+            params.scale_factor.is_finite() && params.scale_factor > 0.0,
+            "glyph scale factor must be finite and positive"
+        );
+        let glyph_id = CGGlyph::try_from(params.glyph_id.0)
+            .map_err(|_| anyhow::anyhow!("glyph id {} exceeds u16 range", params.glyph_id.0))?;
+        if glyph_bounds.size.width.0 <= 0 || glyph_bounds.size.height.0 <= 0 {
             anyhow::bail!("glyph bounds are empty");
-        } else {
-            // Add an extra pixel when the subpixel variant isn't zero to make room for anti-aliasing.
-            let mut bitmap_size = glyph_bounds.size;
-            if params.subpixel_variant.x > 0 {
-                bitmap_size.width += DevicePixels(1);
-            }
-            if params.subpixel_variant.y > 0 {
-                bitmap_size.height += DevicePixels(1);
-            }
-            let bitmap_size = bitmap_size;
-
-            let width = bitmap_size.width.0 as usize;
-            let height = bitmap_size.height.0 as usize;
-            let pixel_size = if params.is_emoji { 4 } else { 1 };
-            let stride = width * pixel_size;
-
-            let draw = |cx: CGContext| {
-                // Map Core Text's baseline into the top-left-based raster bounds.
-                cx.translate(
-                    -glyph_bounds.origin.x.0 as CGFloat,
-                    (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
-                );
-                cx.scale(
-                    params.scale_factor as CGFloat,
-                    params.scale_factor as CGFloat,
-                );
-
-                let subpixel_shift = params
-                    .subpixel_variant
-                    .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
-                if params.dilation == UNSMOOTHED_GLYPH {
-                    cx.set_should_smooth_fonts(false);
-                    cx.set_gray_fill_color(0.0, 1.0);
-                } else if cfg!(target_os = "macos") && params.dilation > 0 {
-                    let luminance = params.dilation as f64 * 0.25;
-                    cx.set_should_smooth_fonts(true);
-                    cx.set_gray_fill_color(luminance, 1.0);
-                } else {
-                    cx.set_gray_fill_color(0.0, 1.0);
-                }
-                // Core Graphics snaps color bitmaps to whole pixels. When the bottom edge falls
-                // halfway, it rounds up for text drawn above the origin and down at the origin.
-                // Lift the baseline a little so a cached glyph lands where a line of text would.
-                let lift = if params.is_emoji {
-                    1. / (1024. * params.scale_factor as CGFloat)
-                } else {
-                    0.
-                };
-                self.sized_fonts.with(
-                    params.font_id,
-                    params.font_size,
-                    || self.state.read().fonts[params.font_id.0].font.native_font(),
-                    |font| {
-                        font.draw_glyphs(
-                            &[params.glyph_id.0 as CGGlyph],
-                            &[CGPoint::new(
-                                (subpixel_shift.x / params.scale_factor) as CGFloat,
-                                (subpixel_shift.y / params.scale_factor) as CGFloat + lift,
-                            )],
-                            cx,
-                        )
-                    },
-                );
-            };
-
-            // Keep a small, independent bitmap per format on each rasterizing thread.
-            // Core Graphics owns the storage, released with the thread-local context.
-            const SIDE: usize = 128;
-            thread_local! {
-                static MASK: std::cell::RefCell<CGContext> = std::cell::RefCell::new(glyph_context(None, SIDE, SIDE, false));
-                static COLOR: std::cell::RefCell<CGContext> = std::cell::RefCell::new(glyph_context(None, SIDE, SIDE, true));
-            }
-            let mut bytes = if width <= SIDE && height <= SIDE {
-                let scratch = if params.is_emoji { &COLOR } else { &MASK };
-                scratch.with_borrow_mut(|cx| {
-                    let row = SIDE * pixel_size;
-                    let offset = (SIDE - height) * row;
-                    // The origin is at the bottom left, but the first row is at the top.
-                    for line in cx.data()[offset..].chunks_exact_mut(row) {
-                        line[..stride].fill(0);
-                    }
-                    cx.save();
-                    draw(cx.clone());
-                    cx.restore();
-                    let mut bytes = Vec::with_capacity(stride * height);
-                    for line in cx.data()[offset..].chunks_exact(row) {
-                        bytes.extend_from_slice(&line[..stride]);
-                    }
-                    bytes
-                })
-            } else {
-                let mut bytes = vec![0; stride * height];
-                draw(glyph_context(
-                    Some(&mut bytes),
-                    width,
-                    height,
-                    params.is_emoji,
-                ));
-                bytes
-            };
-
-            if params.is_emoji {
-                // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
-                for pixel in bytes.chunks_exact_mut(4) {
-                    swap_rgba_pa_to_bgra(pixel);
-                }
-            }
-
-            Ok((bitmap_size, bytes))
         }
+        // Add an extra pixel when the subpixel variant isn't zero to make room for anti-aliasing.
+        let width_px = glyph_bounds
+            .size
+            .width
+            .0
+            .checked_add(i32::from(params.subpixel_variant.x > 0))
+            .context("glyph bitmap width overflowed")?;
+        let height_px = glyph_bounds
+            .size
+            .height
+            .0
+            .checked_add(i32::from(params.subpixel_variant.y > 0))
+            .context("glyph bitmap height overflowed")?;
+        anyhow::ensure!(
+            width_px <= MAX_GLYPH_DIM && height_px <= MAX_GLYPH_DIM,
+            "glyph bitmap size ({width_px}x{height_px}) exceeds maximum dimension {MAX_GLYPH_DIM}"
+        );
+        let bitmap_size = gpui::size(DevicePixels(width_px), DevicePixels(height_px));
+
+        let width = width_px as usize;
+        let height = height_px as usize;
+        let pixel_size = if params.is_emoji { 4 } else { 1 };
+        let stride = width
+            .checked_mul(pixel_size)
+            .context("glyph bitmap stride overflowed")?;
+        let byte_len = stride
+            .checked_mul(height)
+            .context("glyph bitmap byte length overflowed")?;
+
+        let subpixel_shift = params
+            .subpixel_variant
+            .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+        // Core Graphics snaps color bitmaps to whole pixels. When the bottom edge falls
+        // halfway, it rounds up for text drawn above the origin and down at the origin.
+        // Lift the baseline a little so a cached glyph lands where a line of text would.
+        let lift = if params.is_emoji {
+            1. / (1024. * params.scale_factor as CGFloat)
+        } else {
+            0.
+        };
+        let glyph_position = CGPoint::new(
+            (subpixel_shift.x / params.scale_factor) as CGFloat,
+            (subpixel_shift.y / params.scale_factor) as CGFloat + lift,
+        );
+        anyhow::ensure!(
+            glyph_position.x.is_finite() && glyph_position.y.is_finite(),
+            "glyph subpixel offset is not finite"
+        );
+
+        let sized_font = self
+            .sized_fonts
+            .try_with(
+                params.font_id,
+                params.font_size,
+                || {
+                    self.state
+                        .read()
+                        .fonts
+                        .get(params.font_id.0)
+                        .map(|loaded| loaded.font.native_font())
+                },
+                CTFont::clone,
+            )
+            .context("invalid font id")?;
+
+        let draw = |cx: CGContext| {
+            // Map Core Text's baseline into the top-left-based raster bounds.
+            cx.translate(
+                -f64::from(glyph_bounds.origin.x.0),
+                f64::from(glyph_bounds.origin.y.0) + f64::from(glyph_bounds.size.height.0),
+            );
+            cx.scale(
+                params.scale_factor as CGFloat,
+                params.scale_factor as CGFloat,
+            );
+
+            if params.dilation == UNSMOOTHED_GLYPH {
+                cx.set_should_smooth_fonts(false);
+                cx.set_gray_fill_color(0.0, 1.0);
+            } else if cfg!(target_os = "macos") && params.dilation > 0 {
+                let luminance = params.dilation as f64 * 0.25;
+                cx.set_should_smooth_fonts(true);
+                cx.set_gray_fill_color(luminance, 1.0);
+            } else {
+                cx.set_gray_fill_color(0.0, 1.0);
+            }
+            sized_font.draw_glyphs(&[glyph_id], &[glyph_position], cx);
+        };
+
+        // Keep a small, independent bitmap per format on each rasterizing thread.
+        // Core Graphics owns the storage, released with the thread-local context.
+        const SIDE: usize = 128;
+        thread_local! {
+            static MASK: std::cell::RefCell<CGContext> = std::cell::RefCell::new(glyph_context(None, SIDE, SIDE, false));
+            static COLOR: std::cell::RefCell<CGContext> = std::cell::RefCell::new(glyph_context(None, SIDE, SIDE, true));
+        }
+        let mut bytes = if width <= SIDE && height <= SIDE {
+            let scratch = if params.is_emoji { &COLOR } else { &MASK };
+            scratch.with_borrow_mut(|cx| {
+                let row = SIDE * pixel_size;
+                let offset = (SIDE - height) * row;
+                // The origin is at the bottom left, but the first row is at the top.
+                for line in cx.data()[offset..].chunks_exact_mut(row) {
+                    line[..stride].fill(0);
+                }
+                cx.save();
+                draw(cx.clone());
+                cx.restore();
+                let mut bytes = Vec::with_capacity(byte_len);
+                for line in cx.data()[offset..].chunks_exact(row) {
+                    bytes.extend_from_slice(&line[..stride]);
+                }
+                bytes
+            })
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(byte_len)
+                .context("allocating glyph bitmap")?;
+            bytes.resize(byte_len, 0);
+            draw(glyph_context(
+                Some(&mut bytes),
+                width,
+                height,
+                params.is_emoji,
+            ));
+            bytes
+        };
+
+        if params.is_emoji {
+            // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
+            for pixel in bytes.chunks_exact_mut(4) {
+                swap_rgba_pa_to_bgra(pixel);
+            }
+        }
+
+        Ok((bitmap_size, bytes))
     }
 }
 
@@ -1075,14 +1191,25 @@ impl SizedFonts {
         base_font: impl FnOnce() -> CTFont,
         f: impl FnOnce(&CTFont) -> R,
     ) -> R {
+        self.try_with(font_id, size, || Some(base_font()), f)
+            .expect("base font exists")
+    }
+
+    fn try_with<R>(
+        &self,
+        font_id: FontId,
+        size: Pixels,
+        base_font: impl FnOnce() -> Option<CTFont>,
+        f: impl FnOnce(&CTFont) -> R,
+    ) -> Option<R> {
         let key = (font_id, f32::from(size).to_bits());
         let cached = self.0.read().get(&key).cloned();
         if let Some(font) = cached {
-            return f(&font);
+            return Some(f(&font));
         }
         // Layout already holds the state lock. Never acquire it from inside
         // the cache lock when resolving a fallback face for rasterization.
-        let base = base_font();
+        let base = base_font()?;
         let font = {
             let mut fonts = self.0.write();
             if let Some(font) = fonts.get(&key) {
@@ -1096,7 +1223,7 @@ impl SizedFonts {
                 font
             }
         };
-        f(&font)
+        Some(f(&font))
     }
 }
 
@@ -1129,7 +1256,11 @@ impl AppleTextSystemState {
             for run in font_runs {
                 let loaded = &state.fonts[run.font_id.0];
                 let metrics = &loaded.metrics;
-                let font_scale = f32::from(font_size) / metrics.units_per_em as f32;
+                let font_scale = if metrics.units_per_em > 0 {
+                    f32::from(font_size) / metrics.units_per_em as f32
+                } else {
+                    0.0
+                };
                 max_ascent = max_ascent.max(metrics.ascent * font_scale);
                 max_descent = max_descent.max(-metrics.descent * font_scale);
                 if run.len == 0 {
@@ -1474,8 +1605,9 @@ impl AppleTextSystemState {
         sized_fonts: &SizedFonts,
         shaped_words: Option<&ShapedWordCache>,
     ) -> LineLayout {
-        // Core Text would shape the text at the size its base font was loaded with.
-        if font_size <= Pixels::ZERO {
+        // Core Text would shape the text at the size its base font was loaded with, and
+        // non-finite sizes would poison cached font runs and layout metrics.
+        if !f32::from(font_size).is_finite() || font_size <= Pixels::ZERO {
             return LineLayout {
                 font_size,
                 len: text.len(),
@@ -1589,7 +1721,11 @@ impl AppleTextSystemState {
                 let font = &loaded.font;
 
                 let font_metrics = &loaded.metrics;
-                let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
+                let font_scale = if font_metrics.units_per_em > 0 {
+                    f32::from(font_size) / font_metrics.units_per_em as f32
+                } else {
+                    0.0
+                };
                 max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
                 max_descent = max_descent.max(-font_metrics.descent * font_scale);
 
@@ -2694,16 +2830,16 @@ mod optical_size_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        CFNumber, CFString, CTFontTraits, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS,
-        has_required_font_traits, join_clusters, kCTFontSlantTrait, kCTFontSymbolicTrait,
-        kCTFontWeightTrait, kCTFontWidthTrait, may_join_another,
+        CFNumber, CFString, CTFontTraits, MAX_GLYPH_DIM, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS,
+        checked_raster_bounds, has_required_font_traits, join_clusters, kCTFontSlantTrait,
+        kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait, may_join_another,
     };
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
     use gpui::{
-        DevicePixels, FontFallbacks, FontRun, FontWeight, GlyphId, LineLayout, PlatformTextSystem,
-        RenderGlyphParams, ShapedGlyph, font, point, px,
+        DevicePixels, FontFallbacks, FontId, FontRun, FontWeight, GlyphId, LineLayout,
+        PlatformTextSystem, RenderGlyphParams, ShapedGlyph, font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
     use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -3665,5 +3801,210 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_invalid_oversized_and_overflowing_glyph_and_layout_inputs_are_rejected() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let glyph_id = fonts.glyph_for_char(font_id, 'A').unwrap();
+        let make = |font_size: f32, scale_factor: f32, is_emoji: bool| RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(font_size),
+            subpixel_variant: point(0, 0),
+            scale_factor,
+            is_emoji,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+
+        // Non-positive, non-finite, and oversized sizes must return empty raster bounds and
+        // never leak Core Text's default 12pt face or overflow `Bounds::dilate`.
+        for is_emoji in [false, true] {
+            for (font_size, scale_factor) in [
+                (0.0, 1.0),
+                (-16.0, 1.0),
+                (f32::NAN, 1.0),
+                (f32::INFINITY, 1.0),
+                (f32::NEG_INFINITY, 1.0),
+                (16.0, 0.0),
+                (16.0, -1.0),
+                (16.0, f32::NAN),
+                (16.0, f32::INFINITY),
+                (16.0, f32::NEG_INFINITY),
+                (10_000.0, 1.0),
+                (4096.0, 2.0),
+            ] {
+                let params = make(font_size, scale_factor, is_emoji);
+                let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+                assert!(
+                    bounds.size.width.0 == 0 && bounds.size.height.0 == 0,
+                    "expected empty bounds for is_emoji={is_emoji}, font_size={font_size}, scale_factor={scale_factor}, got {bounds:?}"
+                );
+                if !font_size.is_finite()
+                    || font_size <= 0.0
+                    || !scale_factor.is_finite()
+                    || scale_factor <= 0.0
+                {
+                    let valid_bounds = gpui::Bounds::new(
+                        point(DevicePixels(0), DevicePixels(0)),
+                        gpui::size(DevicePixels(4), DevicePixels(4)),
+                    );
+                    assert!(
+                        fonts.rasterize_glyph(&params, valid_bounds).is_err(),
+                        "expected rasterize_glyph Err for is_emoji={is_emoji}, font_size={font_size}, scale_factor={scale_factor}"
+                    );
+                }
+            }
+        }
+
+        // Direct `rasterize_glyph` calls with negative, zero, overflowing, or oversized bounds
+        // must return `Err` instead of panicking or OOMing.
+        let valid_params = make(16.0, 1.0, false);
+        for bad_bounds in [
+            gpui::Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                gpui::size(DevicePixels(0), DevicePixels(8)),
+            ),
+            gpui::Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                gpui::size(DevicePixels(-7), DevicePixels(-9)),
+            ),
+            gpui::Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                gpui::size(DevicePixels(i32::MAX), DevicePixels(4)),
+            ),
+            gpui::Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                gpui::size(DevicePixels(MAX_GLYPH_DIM + 1), DevicePixels(4)),
+            ),
+            gpui::Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                gpui::size(DevicePixels(4), DevicePixels(MAX_GLYPH_DIM + 1)),
+            ),
+        ] {
+            assert!(
+                fonts.rasterize_glyph(&valid_params, bad_bounds).is_err(),
+                "expected Err for {bad_bounds:?}"
+            );
+        }
+
+        // Subpixel padding pushing width over `MAX_GLYPH_DIM` is also rejected.
+        let mut padded_params = valid_params.clone();
+        padded_params.subpixel_variant = point(1, 0);
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    &padded_params,
+                    gpui::Bounds::new(
+                        point(DevicePixels(0), DevicePixels(0)),
+                        gpui::size(DevicePixels(MAX_GLYPH_DIM), DevicePixels(4)),
+                    ),
+                )
+                .is_err()
+        );
+
+        // Subnormal positive scale that would overflow `subpixel_shift / scale_factor` to
+        // infinity is rejected instead of passing `INFINITY` to CoreText.
+        let mut subnormal_scale = padded_params;
+        subnormal_scale.scale_factor = f32::from_bits(1);
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    &subnormal_scale,
+                    gpui::Bounds::new(
+                        point(DevicePixels(0), DevicePixels(0)),
+                        gpui::size(DevicePixels(4), DevicePixels(4)),
+                    ),
+                )
+                .is_err()
+        );
+
+        // Extreme origins like `i32::MIN` must not panic in baseline translation.
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    &valid_params,
+                    gpui::Bounds::new(
+                        point(DevicePixels(i32::MIN), DevicePixels(0)),
+                        gpui::size(DevicePixels(4), DevicePixels(4)),
+                    ),
+                )
+                .is_ok()
+        );
+
+        // Out-of-range glyph IDs and unknown font IDs are rejected cleanly.
+        let mut bad_glyph = valid_params.clone();
+        bad_glyph.glyph_id = GlyphId(u32::from(u16::MAX) + 1);
+        assert!(fonts.glyph_raster_bounds(&bad_glyph).is_err());
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    &bad_glyph,
+                    gpui::Bounds::new(
+                        point(DevicePixels(0), DevicePixels(0)),
+                        gpui::size(DevicePixels(4), DevicePixels(4)),
+                    ),
+                )
+                .is_err()
+        );
+
+        let mut bad_font = valid_params;
+        bad_font.font_id = FontId(usize::MAX);
+        assert_eq!(
+            fonts.glyph_raster_bounds(&bad_font).unwrap(),
+            gpui::Bounds::default()
+        );
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    &bad_font,
+                    gpui::Bounds::new(
+                        point(DevicePixels(0), DevicePixels(0)),
+                        gpui::size(DevicePixels(4), DevicePixels(4)),
+                    ),
+                )
+                .is_err()
+        );
+
+        // Non-finite and negative font sizes in `layout_line` must produce an empty layout and
+        // never poison `SizedFonts`.
+        let cached_before = fonts.sized_fonts.0.read().len();
+        let runs = [FontRun { font_id, len: 3 }];
+        for size in [0.0, -16.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let layout = fonts.layout_line("abc", px(size), &runs);
+            assert!(
+                layout.runs.is_empty() && layout.width == px(0.0) && layout.len == 3,
+                "expected empty layout for font_size={size}, got width={:?} runs={}",
+                layout.width,
+                layout.runs.len()
+            );
+        }
+        assert_eq!(fonts.sized_fonts.0.read().len(), cached_before);
+
+        // Helper boundary checks for `checked_raster_bounds`.
+        assert!(checked_raster_bounds(0.0, 0.0, 10.0, 10.0, point(0, 0)).is_some());
+        assert!(
+            checked_raster_bounds(0.0, 0.0, (MAX_GLYPH_DIM - 2) as f64, 1.0, point(0, 0)).is_some()
+        );
+        assert!(
+            checked_raster_bounds(0.0, 0.0, (MAX_GLYPH_DIM - 2) as f64, 1.0, point(1, 0)).is_none()
+        );
+        assert!(
+            checked_raster_bounds(0.0, 0.0, (MAX_GLYPH_DIM - 1) as f64, 1.0, point(0, 0)).is_none()
+        );
+        assert!(checked_raster_bounds(10.0, 0.0, 5.0, 10.0, point(0, 0)).is_none());
+        assert!(checked_raster_bounds(f64::NAN, 0.0, 10.0, 10.0, point(0, 0)).is_none());
+        assert!(
+            checked_raster_bounds(
+                f64::from(i32::MIN),
+                0.0,
+                f64::from(i32::MIN) + 4.0,
+                4.0,
+                point(0, 0)
+            )
+            .is_none()
+        );
     }
 }

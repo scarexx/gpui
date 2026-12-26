@@ -608,7 +608,11 @@ impl ShapedWordCache {
             let mut max_descent = 0.0f32;
             for run in font_runs {
                 let metrics = &state.fonts[run.font_id.0].metrics;
-                let font_scale = f32::from(font_size) / metrics.units_per_em as f32;
+                let font_scale = if metrics.units_per_em > 0 {
+                    f32::from(font_size) / metrics.units_per_em as f32
+                } else {
+                    0.0
+                };
                 max_ascent = max_ascent.max(metrics.ascent * font_scale);
                 max_descent = max_descent.max(-metrics.descent * font_scale);
             }
