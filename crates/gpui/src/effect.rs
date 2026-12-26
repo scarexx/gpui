@@ -35,6 +35,32 @@ pub struct BackdropEffect {
     pub steps: Vec<EffectStep>,
 }
 
+impl BackdropEffect {
+    /// Whether `self` and `other` touch the same [`EffectContents::Kept`] image with at least one write.
+    pub fn shares_kept_image(&self, other: &Self) -> bool {
+        let writes = |effect: &Self, target: &Rc<EffectImage>| {
+            effect.steps.iter().any(|step| {
+                step.kept_image()
+                    .is_some_and(|image| Rc::ptr_eq(image, target))
+            })
+        };
+        let reads = |effect: &Self, target: &Rc<EffectImage>| {
+            effect.steps.iter().any(|step| {
+                step.resources().iter().any(
+                    |binding| matches!(binding, EffectBinding::Image(image) if Rc::ptr_eq(image, target)),
+                )
+            })
+        };
+        self.steps.iter().any(|step| {
+            step.kept_image()
+                .is_some_and(|image| writes(other, image) || reads(other, image))
+        }) || other
+            .steps
+            .iter()
+            .any(|step| step.kept_image().is_some_and(|image| reads(self, image)))
+    }
+}
+
 /// A shader module. Renderers cache the compiled module by the address of `source`.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectShader {

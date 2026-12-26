@@ -388,6 +388,7 @@ impl Effects {
         let mut result = Ok(());
         for group in effect_groups(jobs, |job, other| {
             job.effect.bounds.intersects(&other.effect.bounds)
+                || job.effect.shares_kept_image(other.effect)
         }) {
             result = self.run_group(device, command_buffer, frame, group);
             // Metal keeps the order of accesses to a texture, so the next group can use them again.
@@ -1876,6 +1877,71 @@ mod tests {
         })?;
         assert_eq!(encoder.pooled().0, 2);
         assert_eq!(direct, copied);
+        Ok(())
+    }
+
+    #[test]
+    fn a_disjoint_compute_effect_reads_the_kept_image_an_earlier_effect_wrote() -> Result<()> {
+        const READ_KEPT_COMPUTE: EffectShader = EffectShader {
+            label: "read_kept_compute",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var kept: texture_2d<f32>;
+                @group(0) @binding(1) var out: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(8, 8)
+                fn copy(@builtin(global_invocation_id) id: vec3u) {
+                    textureStore(out, vec2i(id.xy), textureLoad(kept, vec2i(8, 32), 0));
+                }
+            ",
+        };
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let kept = test_effects::kept_image(SIZE);
+        let area = |x: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(16.), ScaledPixels(64.)),
+        };
+        let mut writer = test_effects::keep(kept.clone());
+        writer.bounds = area(0.);
+        if let Some(EffectStep::Draw {
+            area: step_area, ..
+        }) = writer.steps.first_mut()
+        {
+            *step_area = Some(area(0.));
+        }
+        let reader = BackdropEffect {
+            bounds: area(48.),
+            textures: vec![EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: READ_KEPT_COMPUTE,
+                    entry: "copy",
+                    bindings: vec![EffectBinding::Image(kept), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: SAMPLE_TEXTURE,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![EffectBinding::Texture(0)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(area(48.)),
+                },
+            ],
+        };
+        let mut scene = background();
+        scene.insert_primitive(effect_primitive(writer));
+        scene.insert_primitive(effect_primitive(reader));
+        let pixels = draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
+        // Red background inverted to cyan (BGRA = [255, 255, 0, 255]).
+        assert_eq!(bgra(&pixels, 56, 32), [255, 255, 0, 255]);
         Ok(())
     }
 

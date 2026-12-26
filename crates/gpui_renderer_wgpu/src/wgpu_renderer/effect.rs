@@ -240,7 +240,7 @@ pub(super) fn groups<'a, 'b>(
         )
     };
     effect_groups(effects, move |placed, other| {
-        pixels(placed).intersects(&pixels(other))
+        pixels(placed).intersects(&pixels(other)) || placed.effect.shares_kept_image(&other.effect)
     })
 }
 
@@ -1829,6 +1829,78 @@ mod tests {
             assert_eq!(pixel(&image, 16, 32), GREEN);
             assert_eq!(pixel(&image, 48, 32), inverted);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_disjoint_compute_effect_reads_the_kept_image_an_earlier_effect_wrote() -> anyhow::Result<()>
+    {
+        const READ_KEPT_COMPUTE: EffectShader = EffectShader {
+            label: "read_kept_compute",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var kept: texture_2d<f32>;
+                @group(0) @binding(1) var out: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(1, 1, 1)
+                fn copy(@builtin(global_invocation_id) id: vec3u) {
+                    textureStore(out, vec2i(id.xy), textureLoad(kept, vec2i(8, 32), 0));
+                }
+            ",
+        };
+        const COPY_OUT: EffectShader = EffectShader {
+            label: "copy_out",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
+                }
+                @fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+                    return textureLoad(src, vec2i(at.xy), 0);
+                }
+            ",
+        };
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let kept = test_effects::kept_image(SIZE);
+        let mut writer = test_effects::keep(kept.clone());
+        writer.bounds = pixels(0., 0., 16., 64.);
+        if let Some(EffectStep::Draw { area, .. }) = writer.steps.first_mut() {
+            *area = Some(pixels(0., 0., 16., 64.));
+        }
+        let reader = BackdropEffect {
+            bounds: pixels(48., 0., 16., 64.),
+            textures: vec![EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: READ_KEPT_COMPUTE,
+                    entry: "copy",
+                    bindings: vec![EffectBinding::Image(kept), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [64, 64],
+                },
+                EffectStep::Draw {
+                    shader: COPY_OUT,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![EffectBinding::Texture(0)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..3,
+                    area: Some(pixels(48., 0., 16., 64.)),
+                },
+            ],
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, writer, 64.);
+        paint(&mut scene, reader, 64.);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        assert_eq!(pixel(&image, 56, 32), CYAN);
         Ok(())
     }
 
