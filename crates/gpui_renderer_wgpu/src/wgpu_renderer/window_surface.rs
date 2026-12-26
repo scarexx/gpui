@@ -252,4 +252,170 @@ mod tests {
         assert_eq!(configured(&surface), Some(32));
         Ok(())
     }
+
+    #[test]
+    fn replace_surface_releases_ready_attachments_rebuilds_on_format_change_and_keeps_errors_atomic()
+    -> anyhow::Result<()> {
+        use crate::{GpuContext, WgpuSurfaceConfig};
+        use raw_window_handle::{HasWindowHandle, WindowHandle};
+        use std::cell::RefCell;
+
+        struct UnavailableWindow;
+        impl HasWindowHandle for UnavailableWindow {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                Err(HandleError::Unavailable)
+            }
+        }
+
+        let (instance, adapter, device, queue, surface) = noop_surface()?;
+        let size = |width, height| gpui::size(DevicePixels(width), DevicePixels(height));
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 320,
+            height: 240,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: Vec::new(),
+        };
+        let context = WgpuContext::from_native_adapter_and_device(
+            instance.clone(),
+            adapter,
+            device,
+            queue,
+            false,
+            format,
+        );
+        surface.configure(&context.device, &surface_config);
+        let atlas = std::rc::Rc::new(WgpuAtlas::from_context(&context));
+        let mut core = WgpuRendererCore::new(&context, atlas.clone(), format, alpha_mode);
+        core.ensure_depth_texture(
+            wgpu::Extent3d {
+                width: 320,
+                height: 240,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureFormat::Depth16Unorm,
+        );
+        assert!(core.depth_texture.is_some());
+
+        let mut renderer = SurfaceRenderer {
+            context: None,
+            compositor_gpu: None,
+            state: RendererState::Ready {
+                surface: surface.into(),
+                core,
+            },
+            drawn_size: size(320, 240),
+            surface_config,
+            is_resizing: false,
+            atlas,
+            transparent_alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+            opaque_alpha_mode: alpha_mode,
+            transparent: false,
+            max_texture_size: u32::MAX,
+            is_bgr: false,
+            failed_frame_count: 0,
+            device_errors: std::sync::Arc::clone(context.errors()),
+            observed_error_generation: 0,
+            last_surface_error: None,
+            surface_lost: true,
+            needs_redraw: false,
+            shown: Some(Default::default()),
+        };
+
+        // Direct Ready replacement releases old surface attachments and clamps negative sizes
+        // without panicking even when `max_texture_size > i32::MAX`.
+        let next_raw = RawWindowHandle::Web(WebWindowHandle::new(2));
+        renderer.replace_surface_raw(
+            next_raw,
+            WgpuSurfaceConfig {
+                size: size(-10, 64),
+                transparent: false,
+                preferred_present_mode: None,
+            },
+            &instance,
+        )?;
+        assert_eq!(renderer.drawn_size, size(1, 64));
+        assert!(!renderer.surface_lost);
+        assert!(renderer.shown.is_none());
+        let RendererState::Ready { core, .. } = &renderer.state else {
+            unreachable!("renderer should remain ready");
+        };
+        assert!(core.depth_texture.is_none());
+
+        // Switching the surface view format rebuilds pipelines even if alpha_mode is unchanged.
+        let mut rgba_config = renderer.surface_config.clone();
+        rgba_config.format = wgpu::TextureFormat::Rgba8Unorm;
+        rgba_config.view_formats.clear();
+        let next_surface = crate::wgpu_renderer::create_surface(&instance, next_raw)?;
+        renderer.install_replaced_surface(
+            next_surface,
+            rgba_config,
+            renderer.transparent_alpha_mode,
+            renderer.opaque_alpha_mode,
+            false,
+        );
+        let RendererState::Ready { core, .. } = &renderer.state else {
+            unreachable!("renderer should remain ready");
+        };
+        assert_eq!(core.target_format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(
+            core.resources.pipelines.surface_format,
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+
+        // Capability negotiation failure (noop reports empty capabilities) is atomic: the
+        // previous Ready surface and configuration stay intact.
+        let shared: GpuContext = std::rc::Rc::new(RefCell::new(Some(context)));
+        renderer.context = Some(shared);
+        let saved_size = renderer.drawn_size;
+        let saved_format = renderer.surface_config.format;
+        let saved_transparent = renderer.transparent;
+        assert!(
+            renderer
+                .replace_surface_raw(
+                    next_raw,
+                    WgpuSurfaceConfig {
+                        size: size(500, 400),
+                        transparent: true,
+                        preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+                    },
+                    &instance,
+                )
+                .is_err()
+        );
+        assert!(matches!(renderer.state, RendererState::Ready { .. }));
+        assert_eq!(renderer.drawn_size, saved_size);
+        assert_eq!(renderer.surface_config.format, saved_format);
+        assert_eq!(renderer.transparent, saved_transparent);
+
+        // After `destroy()`, `replace_surface` rejects Released before touching state or the window.
+        renderer.destroy();
+        renderer.shown = Some(Default::default());
+        let released_err = renderer
+            .replace_surface(
+                &UnavailableWindow,
+                WgpuSurfaceConfig {
+                    size: size(777, 555),
+                    transparent: true,
+                    preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+                },
+                &instance,
+            )
+            .unwrap_err();
+        assert!(
+            released_err.to_string().contains("released"),
+            "unexpected error: {released_err:#}"
+        );
+        assert_eq!(renderer.drawn_size, saved_size);
+        assert_eq!(renderer.surface_config.width, saved_size.width.0 as u32);
+        assert_eq!(renderer.transparent, saved_transparent);
+        assert!(renderer.shown.is_some());
+        Ok(())
+    }
 }

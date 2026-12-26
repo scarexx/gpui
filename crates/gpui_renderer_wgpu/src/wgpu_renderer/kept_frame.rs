@@ -83,10 +83,9 @@ impl WgpuRendererCore {
         let last_mostly_changed = std::mem::replace(&mut self.mostly_changed, mostly_changed);
 
         // Taken out until the frame is drawn, so that the one after a failure starts over.
-        let kept = self
-            .kept_frame
-            .take()
-            .filter(|kept| kept.texture.size() == extent);
+        let kept = self.kept_frame.take().filter(|kept| {
+            kept.texture.size() == extent && kept.texture.format() == self.target_format
+        });
         // One frame says little about the next one, but two alike do.
         let keep = if mostly_changed == last_mostly_changed {
             !mostly_changed

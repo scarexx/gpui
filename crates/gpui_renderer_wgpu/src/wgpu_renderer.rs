@@ -731,30 +731,13 @@ impl SurfaceRenderer {
             );
         }
 
-        let pick_alpha_mode =
-            |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
-                preferences
-                    .iter()
-                    .find(|p| surface_caps.alpha_modes.contains(p))
-                    .copied()
-                    .or_else(|| surface_caps.alpha_modes.first().copied())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Surface reports no supported alpha modes for adapter {:?}",
-                            adapter.get_info().name
-                        )
-                    })
-            };
-
-        let transparent_alpha_mode = pick_alpha_mode(&[
-            wgpu::CompositeAlphaMode::PreMultiplied,
-            wgpu::CompositeAlphaMode::Inherit,
-        ])?;
-
-        let opaque_alpha_mode = pick_alpha_mode(&[
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::Inherit,
-        ])?;
+        let (transparent_alpha_mode, opaque_alpha_mode) =
+            select_surface_alpha_modes(&surface_caps.alpha_modes).map_err(|_| {
+                anyhow::anyhow!(
+                    "Surface reports no supported alpha modes for adapter {:?}",
+                    adapter.get_info().name
+                )
+            })?;
 
         let alpha_mode = if config.transparent {
             transparent_alpha_mode
@@ -2684,7 +2667,15 @@ impl WgpuRendererCore {
                             .chunk_by(|a, b| a.order == b.order && runs_effect(a) == runs_effect(b))
                         {
                             if !run.first().is_some_and(runs_effect) {
-                                custom::draw(run, &mut pass, size, minimum_depth, scissor);
+                                custom::draw(
+                                    run,
+                                    &mut pass,
+                                    size,
+                                    self.target_format,
+                                    self.max_texture_size,
+                                    minimum_depth,
+                                    scissor,
+                                );
                                 continue;
                             }
                             end_scene_pass(pass, queries);
@@ -3593,64 +3584,121 @@ impl SurfaceRenderer {
         config: WgpuSurfaceConfig,
         instance: &wgpu::Instance,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(self.state, RendererState::Released),
+            "Cannot replace the surface: GPU resources have been released"
+        );
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        self.replace_surface_raw(window_handle.as_raw(), config, instance)
+    }
 
-        let surface = create_surface(instance, window_handle.as_raw())?;
+    #[cfg(not(target_family = "wasm"))]
+    fn replace_surface_raw(
+        &mut self,
+        window_handle: raw_window_handle::RawWindowHandle,
+        config: WgpuSurfaceConfig,
+        instance: &wgpu::Instance,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(self.state, RendererState::Released),
+            "Cannot replace the surface: GPU resources have been released"
+        );
 
-        let max_side = self.max_texture_size as i32;
-        let width = config.size.width.0.clamp(1, max_side) as u32;
-        let height = config.size.height.0.clamp(1, max_side) as u32;
+        let surface = create_surface(instance, window_handle)?;
 
-        let alpha_mode = if config.transparent {
-            self.transparent_alpha_mode
+        let width = positive_surface_dim(config.size.width.0)
+            .min(self.max_texture_size)
+            .max(1);
+        let height = positive_surface_dim(config.size.height.0)
+            .min(self.max_texture_size)
+            .max(1);
+
+        let mut next_config = self.surface_config.clone();
+        let mut next_transparent_alpha = self.transparent_alpha_mode;
+        let mut next_opaque_alpha = self.opaque_alpha_mode;
+        next_config.width = width;
+        next_config.height = height;
+        next_config.alpha_mode = if config.transparent {
+            next_transparent_alpha
         } else {
-            self.opaque_alpha_mode
+            next_opaque_alpha
         };
-        let alpha_mode_changed = alpha_mode != self.surface_config.alpha_mode;
-
-        self.shown = None;
-        self.surface_config.width = width;
-        self.surface_config.height = height;
-        self.drawn_size = config_size(&self.surface_config);
-        self.surface_config.alpha_mode = alpha_mode;
-        self.transparent = config.transparent;
         if let Some(mode) = config.preferred_present_mode {
-            self.surface_config.present_mode = mode;
+            next_config.present_mode = mode;
         }
         if let Some(shared) = &self.context
             && let Some(context) = shared.borrow().as_ref()
         {
             let capabilities = surface.get_capabilities(&context.adapter);
+            let view_formats_supported = context
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
             let device_type = context.adapter.get_info().device_type;
-            fit_surface_config(&mut self.surface_config, &capabilities, device_type);
+            fit_surface_config(
+                &mut next_config,
+                &mut next_transparent_alpha,
+                &mut next_opaque_alpha,
+                config.transparent,
+                &capabilities,
+                view_formats_supported,
+                device_type,
+            )?;
         }
 
+        self.install_replaced_surface(
+            surface,
+            next_config,
+            next_transparent_alpha,
+            next_opaque_alpha,
+            config.transparent,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn install_replaced_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        next_config: wgpu::SurfaceConfiguration,
+        next_transparent_alpha: wgpu::CompositeAlphaMode,
+        next_opaque_alpha: wgpu::CompositeAlphaMode,
+        transparent: bool,
+    ) {
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
-                core,
+                mut core,
                 surface: old_surface,
             } => {
                 drop(old_surface);
+                core.release_surface_attachments();
                 core
             }
             RendererState::Unconfigured { core } => core,
-            RendererState::Released => {
-                anyhow::bail!("Cannot replace the surface: GPU resources have been released")
-            }
+            RendererState::Released => unreachable!("checked before replacing surface"),
         };
-        if alpha_mode_changed {
-            core.rebuild_pipelines(SurfaceFormats::of(&self.surface_config).view, alpha_mode);
+        core.damage.reset();
+        let next_view_format = SurfaceFormats::of(&next_config).view;
+        if next_view_format != core.target_format
+            || next_config.alpha_mode != core.resources.pipelines.alpha_mode
+        {
+            core.rebuild_pipelines(next_view_format, next_config.alpha_mode);
         }
-        surface.configure(&core.resources.device, &self.surface_config);
+        surface.configure(&core.resources.device, &next_config);
+        self.shown = None;
+        self.surface_config = next_config;
+        self.drawn_size = config_size(&self.surface_config);
+        self.transparent_alpha_mode = next_transparent_alpha;
+        self.opaque_alpha_mode = next_opaque_alpha;
+        self.transparent = transparent;
         self.state = RendererState::Ready {
             surface: surface.into(),
             core,
         };
         self.surface_lost = false;
-
-        Ok(())
     }
 
     pub fn destroy(&mut self) {
@@ -4431,18 +4479,59 @@ fn config_size(config: &wgpu::SurfaceConfiguration) -> Size<DevicePixels> {
     }
 }
 
+fn select_surface_alpha_modes(
+    alpha_modes: &[wgpu::CompositeAlphaMode],
+) -> anyhow::Result<(wgpu::CompositeAlphaMode, wgpu::CompositeAlphaMode)> {
+    let pick = |preferences: &[wgpu::CompositeAlphaMode]| {
+        preferences
+            .iter()
+            .find(|mode| alpha_modes.contains(mode))
+            .copied()
+            .or_else(|| alpha_modes.first().copied())
+            .ok_or_else(|| anyhow::anyhow!("Surface reports no supported alpha modes"))
+    };
+    let transparent = pick(&[
+        wgpu::CompositeAlphaMode::PreMultiplied,
+        wgpu::CompositeAlphaMode::Inherit,
+    ])?;
+    let opaque = pick(&[
+        wgpu::CompositeAlphaMode::Opaque,
+        wgpu::CompositeAlphaMode::Inherit,
+    ])?;
+    Ok((transparent, opaque))
+}
+
 /// Adapts the configuration of a replaced surface to the `capabilities` of the new one.
 #[cfg(not(target_family = "wasm"))]
 fn fit_surface_config(
     config: &mut wgpu::SurfaceConfiguration,
+    transparent_alpha_mode: &mut wgpu::CompositeAlphaMode,
+    opaque_alpha_mode: &mut wgpu::CompositeAlphaMode,
+    transparent: bool,
     capabilities: &wgpu::SurfaceCapabilities,
+    view_formats_supported: bool,
     device_type: wgpu::DeviceType,
-) {
+) -> anyhow::Result<()> {
+    let formats = SurfaceFormats::choose(&capabilities.formats, view_formats_supported)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Replacement surface reports no supported texture formats")
+        })?;
+    let (next_transparent, next_opaque) = select_surface_alpha_modes(&capabilities.alpha_modes)?;
+    config.format = formats.texture;
+    config.view_formats = formats.view_formats();
+    *transparent_alpha_mode = next_transparent;
+    *opaque_alpha_mode = next_opaque;
+    config.alpha_mode = if transparent {
+        next_transparent
+    } else {
+        next_opaque
+    };
     config.usage = surface_usage(capabilities, device_type);
     if !capabilities.present_modes.contains(&config.present_mode) {
         // Every surface supports this mode.
         config.present_mode = wgpu::PresentMode::Fifo;
     }
+    Ok(())
 }
 
 #[inline]
@@ -5946,17 +6035,133 @@ mod tests {
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: Vec::new(),
             };
+            let mut transparent_alpha = wgpu::CompositeAlphaMode::PreMultiplied;
+            let mut opaque_alpha = wgpu::CompositeAlphaMode::Opaque;
             let capabilities = wgpu::SurfaceCapabilities {
+                formats: vec![wgpu::TextureFormat::Bgra8Unorm],
                 present_modes: supported,
+                alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
                 ..Default::default()
             };
-            super::fit_surface_config(&mut config, &capabilities, wgpu::DeviceType::DiscreteGpu);
+            super::fit_surface_config(
+                &mut config,
+                &mut transparent_alpha,
+                &mut opaque_alpha,
+                false,
+                &capabilities,
+                true,
+                wgpu::DeviceType::DiscreteGpu,
+            )
+            .unwrap();
             assert_eq!(
                 config.present_mode, expected,
                 "with {:?}",
                 capabilities.present_modes
             );
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn fit_surface_config_renegotiates_format_view_formats_and_alpha_modes() {
+        use wgpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm};
+
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: Bgra8Unorm,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 1,
+            height: 1,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: PreMultiplied,
+            view_formats: Vec::new(),
+        };
+        let mut transparent_alpha = PreMultiplied;
+        let mut opaque_alpha = Opaque;
+
+        // Switching to a surface with only Rgba8Unorm and PostMultiplied/Inherit renegotiates both.
+        let capabilities = wgpu::SurfaceCapabilities {
+            formats: vec![Rgba8Unorm],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![PostMultiplied, Inherit],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..Default::default()
+        };
+        super::fit_surface_config(
+            &mut config,
+            &mut transparent_alpha,
+            &mut opaque_alpha,
+            true,
+            &capabilities,
+            true,
+            wgpu::DeviceType::DiscreteGpu,
+        )
+        .unwrap();
+        assert_eq!(config.format, Rgba8Unorm);
+        assert!(config.view_formats.is_empty());
+        assert_eq!(transparent_alpha, Inherit);
+        assert_eq!(opaque_alpha, Inherit);
+        assert_eq!(config.alpha_mode, Inherit);
+
+        // Switching to an sRGB-only surface populates non-sRGB view_formats when supported.
+        let srgb_caps = wgpu::SurfaceCapabilities {
+            formats: vec![Bgra8UnormSrgb],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![PostMultiplied],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..Default::default()
+        };
+        super::fit_surface_config(
+            &mut config,
+            &mut transparent_alpha,
+            &mut opaque_alpha,
+            false,
+            &srgb_caps,
+            true,
+            wgpu::DeviceType::DiscreteGpu,
+        )
+        .unwrap();
+        assert_eq!(config.format, Bgra8UnormSrgb);
+        assert_eq!(config.view_formats, vec![Bgra8Unorm]);
+        assert_eq!(config.alpha_mode, PostMultiplied);
+
+        // Empty formats or empty alpha modes fail cleanly instead of configuring invalid values.
+        let empty_formats = wgpu::SurfaceCapabilities {
+            formats: Vec::new(),
+            alpha_modes: vec![Opaque],
+            ..Default::default()
+        };
+        assert!(
+            super::fit_surface_config(
+                &mut config,
+                &mut transparent_alpha,
+                &mut opaque_alpha,
+                false,
+                &empty_formats,
+                true,
+                wgpu::DeviceType::DiscreteGpu,
+            )
+            .is_err()
+        );
+        let empty_alphas = wgpu::SurfaceCapabilities {
+            formats: vec![Bgra8Unorm],
+            alpha_modes: Vec::new(),
+            ..Default::default()
+        };
+        assert!(
+            super::fit_surface_config(
+                &mut config,
+                &mut transparent_alpha,
+                &mut opaque_alpha,
+                false,
+                &empty_alphas,
+                true,
+                wgpu::DeviceType::DiscreteGpu,
+            )
+            .is_err()
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]
