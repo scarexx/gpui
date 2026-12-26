@@ -93,6 +93,7 @@ x11rb::atom_manager! {
         _NET_WM_MOVERESIZE,
         _NET_MOVERESIZE_WINDOW,
         _NET_WM_WINDOW_TYPE,
+        _NET_WM_WINDOW_TYPE_DND,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_STATE_MODAL,
@@ -266,6 +267,18 @@ struct VisualSet {
 
 fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     find_visuals_in_screen(&xcb.setup().roots[screen_index])
+}
+
+pub(super) fn drag_visual(
+    screen: &xproto::Screen,
+    composited: bool,
+) -> Option<(u8, xproto::Visualid)> {
+    let visuals = find_visuals_in_screen(screen);
+    let visual = visuals
+        .transparent
+        .filter(|_| composited)
+        .or(visuals.opaque)?;
+    Some((visual.depth, visual.id))
 }
 
 fn find_visuals_in_screen(screen: &xproto::Screen) -> VisualSet {

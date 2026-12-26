@@ -101,8 +101,16 @@ impl X11Client {
             is_text: matches!(payload, ExternalDragPayload::Text(_)),
             formats,
         });
+        state.drag_icon = payload
+            .picture()
+            .and_then(|picture| DragIcon::new(&state, pointer.root, picture).log_err());
         state.file_drag = Some(FileDrag::new(source, types));
         state.click.clicks.held.release(MouseButton::Left);
+        if let Some(icon) = &state.drag_icon {
+            icon.follow(&connection, (pointer.root_x, pointer.root_y))
+                .log_err();
+            xcb_flush(&connection);
+        }
         Ok(true)
     }
 
@@ -218,7 +226,20 @@ impl X11Client {
                 window.state.borrow().screen_index()
             });
         let root = state.xcb_connection.setup().roots[screen].root;
+        // Without SHAPE the icon itself would be the child returned by TranslateCoordinates.
+        if let Some(icon) = &state.drag_icon
+            && !icon.pass_through
+        {
+            state
+                .xcb_connection
+                .unmap_window(icon.window.window())
+                .log_err();
+        }
         let target = target_at(&state.xcb_connection, &state.atoms, root, (spot.x, spot.y));
+        if let Some(icon) = &state.drag_icon {
+            icon.follow(&state.xcb_connection, (spot.x, spot.y))
+                .log_err();
+        }
         drop(state);
         self.step_file_drag(|drag| drag.moved(target, spot));
     }
@@ -234,6 +255,9 @@ impl X11Client {
         let messages = step(drag);
         let types = drag.types.clone();
         let (source, is_over, has_button) = (drag.source, drag.is_over(), drag.has_button());
+        if !drag.is_held() {
+            state.drag_icon = None;
+        }
         state.send_file_drag_messages(source, &types, messages);
         if is_over && !has_button {
             state.file_drag = None;
@@ -256,6 +280,7 @@ impl X11Client {
         let Some(mut drag) = state.file_drag.take_if(|drag| drag.source == source) else {
             return;
         };
+        state.drag_icon = None;
         let messages = drag.give_up();
         state.send_file_drag_messages(source, &drag.types, messages);
         drop(state);
@@ -373,5 +398,121 @@ fn spot(event: &xinput::ButtonPressEvent) -> Spot {
         x: pixel(event.root_x),
         y: pixel(event.root_y),
         time: event.time,
+    }
+}
+
+pub(super) struct DragIcon {
+    window: xproto::WindowWrapper<Rc<XCBConnection>>,
+    _colors: xproto::ColormapWrapper<Rc<XCBConnection>>,
+    origin: gpui::Point<gpui::DevicePixels>,
+    pass_through: bool,
+}
+
+impl DragIcon {
+    fn new(state: &X11ClientState, root: u32, picture: &gpui::DragPicture) -> anyhow::Result<Self> {
+        use x11rb::protocol::{shape, xproto::*};
+        let c = &state.xcb_connection;
+        let screen = c
+            .setup()
+            .roots
+            .iter()
+            .find(|s| s.root == root)
+            .ok_or_else(|| anyhow::anyhow!("unknown drag screen"))?;
+        let composited = check_compositor_present(c, state.compositor_selection);
+        let (depth, visual) = crate::linux::x11::drag_visual(screen, composited)
+            .ok_or_else(|| anyhow::anyhow!("no drag visual"))?;
+        anyhow::ensure!(
+            c.setup()
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == depth && f.bits_per_pixel == 32)
+        );
+        let mut pixels = picture
+            .to_premultiplied_bgra()
+            .ok_or_else(|| anyhow::anyhow!("invalid drag image"))?;
+        if c.setup().image_byte_order == ImageOrder::MSB_FIRST {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.reverse();
+            }
+        }
+        let (w, h) = (
+            picture.bounds.size.width.0 as u16,
+            picture.bounds.size.height.0 as u16,
+        );
+        let pixmap = PixmapWrapper::create_pixmap(c, depth, root, w, h)?;
+        let gc = GcontextWrapper::create_gc(c, pixmap.pixmap(), &CreateGCAux::new())?;
+        let stride = usize::from(w) * 4;
+        let rows = (c.maximum_request_bytes() - 64) / stride;
+        anyhow::ensure!(rows > 0);
+        for (index, data) in pixels.chunks(rows * stride).enumerate() {
+            c.put_image(
+                ImageFormat::Z_PIXMAP,
+                pixmap.pixmap(),
+                gc.gcontext(),
+                w,
+                (data.len() / stride) as u16,
+                0,
+                (index * rows) as i16,
+                0,
+                depth,
+                data,
+            )?;
+        }
+        let colors =
+            ColormapWrapper::create_colormap(c.clone(), ColormapAlloc::NONE, root, visual)?;
+        let attrs = CreateWindowAux::new()
+            .override_redirect(1)
+            .border_pixel(0)
+            .background_pixmap(pixmap.pixmap())
+            .colormap(colors.colormap());
+        let window = WindowWrapper::create_window(
+            c.clone(),
+            depth,
+            root,
+            0,
+            0,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &attrs,
+        )?;
+        let id = window.window();
+        c.change_property32(
+            PropMode::REPLACE,
+            id,
+            state.atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[state.atoms._NET_WM_WINDOW_TYPE_DND],
+        )?;
+        let pass_through = shape::rectangles(
+            &**c,
+            shape::SO::SET,
+            shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
+            id,
+            0,
+            0,
+            &[],
+        )
+        .is_ok_and(|cookie| cookie.check().is_ok());
+        Ok(Self {
+            window,
+            _colors: colors,
+            origin: picture.bounds.origin,
+            pass_through,
+        })
+    }
+
+    fn follow(&self, c: &XCBConnection, (x, y): (i16, i16)) -> anyhow::Result<()> {
+        let id = self.window.window();
+        let at = xproto::ConfigureWindowAux::new()
+            .x(i32::from(x).saturating_add(self.origin.x.0))
+            .y(i32::from(y).saturating_add(self.origin.y.0))
+            .stack_mode(xproto::StackMode::ABOVE);
+        c.configure_window(id, &at)?;
+        c.map_window(id)?;
+        Ok(())
     }
 }

@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub(crate) mod direct_manipulation;
+mod drag_picture;
 mod events;
 mod registry;
 mod touch;
@@ -230,7 +231,7 @@ struct WindowsWindowState {
     added_layered_for_input_region: Cell<bool>,
     /// The data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<DragFormats>>,
+    pending_external_drag: RefCell<Option<PendingDrag>>,
     /// Whether text of this window is in an OS drag.
     is_dragging_text: Cell<bool>,
 }
@@ -1814,7 +1815,10 @@ impl PlatformWindow for WindowsWindow {
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(formats));
+        let picture = payload.picture().cloned();
+        self.state
+            .pending_external_drag
+            .replace(Some(PendingDrag { formats, picture }));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -2150,6 +2154,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
+/// An accepted drag that the OS doesn't know yet.
+struct PendingDrag {
+    formats: DragFormats,
+    picture: Option<DragPicture>,
+}
+
 /// What an OS drag offers, by clipboard format.
 type DragFormats = Vec<(u32, Owned<HGLOBAL>)>;
 
@@ -2162,9 +2172,12 @@ fn drag_formats(payload: &ExternalDragPayload) -> Result<DragFormats> {
     }
 }
 
-/// Runs the OS drag loop for the formats built by [`drag_formats`].
-fn start_external_drag(hwnd: HWND, formats: DragFormats) -> Result<DROPEFFECT> {
-    let data_object = drag_data(formats)?;
+/// Runs the OS drag loop for the formats built by [`drag_formats`], with the picture at the pointer.
+fn start_external_drag(hwnd: HWND, drag: PendingDrag) -> Result<DROPEFFECT> {
+    let data_object = drag_data(drag.formats)?;
+    if let Some(picture) = drag.picture {
+        drag_picture::attach(&data_object, &picture).log_err();
+    }
     // SAFETY: The source HWND and data object remain live throughout the OS drag loop.
     unsafe {
         Ok(SHDoDragDrop(

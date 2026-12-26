@@ -8,6 +8,7 @@ mod display;
 mod display_link;
 #[cfg(test)]
 mod drag_event_tests;
+mod drag_picture;
 mod drawable_request;
 mod events;
 mod keyboard;

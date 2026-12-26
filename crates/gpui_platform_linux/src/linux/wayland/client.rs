@@ -1010,6 +1010,7 @@ pub(crate) enum DataSourceKind {
 }
 
 pub(crate) struct ExternalDrag {
+    icon: Option<super::cpu_surface::DragIcon>,
     source: wl_data_source::WlDataSource,
     window: WaylandWindowStatePtr,
     is_text: bool,
@@ -1274,9 +1275,21 @@ impl WaylandClientStatePtr {
         }
         // File managers can choose a move within a disk, which takes the file away from the app.
         source.set_actions(DndAction::Copy);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = payload.picture().and_then(|picture| {
+            super::cpu_surface::DragIcon::new(&state.globals, picture, window.surface_scale())
+        });
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|icon| &icon.surface),
+            serial.as_raw(),
+        );
+        if let Some(icon) = &icon {
+            icon.surface.commit();
+        }
 
         state.external_drag = Some(ExternalDrag {
+            icon,
             source,
             window,
             is_text: matches!(payload, ExternalDragPayload::Text(_)),
@@ -1470,6 +1483,11 @@ impl WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
         state.window_order.retain(|id| id != surface_id);
+        if let Some(drag) = &mut state.external_drag
+            && drag.window.ptr_eq(&closed_window)
+        {
+            drag.icon = None;
+        }
         if state.drop_target.as_ref() == Some(surface_id) {
             state.drop_target = None;
         }
@@ -1503,6 +1521,9 @@ impl WaylandClientState {
             log::error!("ignoring wl_seat below the required version");
             return;
         };
+        if let Some(drag) = &mut self.external_drag {
+            drag.icon = None;
+        }
         if let Some(data_device) = self.data_device.take() {
             data_device.release();
         }

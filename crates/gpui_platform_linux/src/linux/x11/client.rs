@@ -381,6 +381,7 @@ pub(crate) struct X11ClientState {
     xdnd_state: Option<Xdnd>,
     /// The drag of files out of one of our windows.
     file_drag: Option<FileDrag>,
+    drag_icon: Option<file_drag_out::DragIcon>,
     file_drag_timer: Option<RegistrationToken>,
     dragged: Option<file_drag_out::Dragged>,
     /// The window that is handling a drop.
@@ -871,6 +872,7 @@ impl X11Connection {
                 primary_item: None,
                 xdnd_state: None,
                 file_drag: None,
+                drag_icon: None,
                 file_drag_timer: None,
                 dragged: None,
                 drop_target: None,

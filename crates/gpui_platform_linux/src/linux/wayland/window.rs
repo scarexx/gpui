@@ -1348,6 +1348,10 @@ impl WaylandWindowStatePtr {
         self.state.borrow().handle
     }
 
+    pub(super) fn surface_scale(&self) -> f32 {
+        self.state.borrow().scale
+    }
+
     pub(crate) fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()
     }

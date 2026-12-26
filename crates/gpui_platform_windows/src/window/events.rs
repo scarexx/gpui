@@ -2255,10 +2255,10 @@ impl WindowsWindowInner {
     }
 
     fn handle_start_external_drag(self: &Rc<Self>, handle: HWND) -> Option<isize> {
-        let formats = self.state.pending_external_drag.take()?;
-        let has_files = formats.iter().any(|&(id, _)| id == CF_HDROP.0 as u32);
+        let drag = self.state.pending_external_drag.take()?;
+        let has_files = drag.formats.iter().any(|&(id, _)| id == CF_HDROP.0 as u32);
         self.state.is_dragging_text.set(!has_files);
-        start_external_drag(handle, formats).log_err();
+        start_external_drag(handle, drag).log_err();
         self.state.is_dragging_text.set(false);
         // GPUI handed its drag to the platform when it accepted this drag, and only `Ended`
         // gives it back. When this message is handled in a nested message loop while the

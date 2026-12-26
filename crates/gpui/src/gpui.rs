@@ -273,13 +273,13 @@ pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspecto
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{
-    BackGestureEvent, BackGesturePhase, ClickEvent, ExternalContent, ExternalContentKinds,
-    ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, GestureEvent, InputEvent,
-    KeyDownEvent, KeyEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LongPressEvent,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseEvent,
-    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, NavigationDirection,
-    PinchEvent, PlatformInput, PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TextDrag,
-    TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+    BackGestureEvent, BackGesturePhase, ClickEvent, DragPicture, ExternalContent,
+    ExternalContentKinds, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
+    GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent, KeyboardButton,
+    KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton, MouseClickEvent,
+    MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    NavigationDirection, PinchEvent, PlatformInput, PressureStage, ScrollDelta, ScrollEvent,
+    ScrollSource, TextDrag, TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 #[doc(hidden)]
 pub use interactive::{ClickCounter, HeldButtons};

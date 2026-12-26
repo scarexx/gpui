@@ -4502,3 +4502,17 @@ mod display_mode_tests {
         assert!(!file_picker_response_was_cancelled(&failure));
     }
 }
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+pub(super) fn pictured_files() -> gpui::ExternalDragPayload {
+    use gpui::{Bounds, DragPicture, FileDragPaths, ImageFrame, RenderImage, point, px, size};
+    let frame = ImageFrame::from_bgra(1, 1, vec![30, 80, 220, 255], Default::default()).unwrap();
+    let picture = DragPicture {
+        image: RenderImage::from_frames([frame]).into(),
+        bounds: Bounds::new(point(px(-12.), px(-9.)), size(px(48.), px(30.))).to_device_pixels(1.),
+    };
+    gpui::ExternalDragPayload::Files(
+        FileDragPaths::new([("/tmp/photo".into(), false), ("/tmp/second".into(), false)])
+            .with_picture(picture),
+    )
+}

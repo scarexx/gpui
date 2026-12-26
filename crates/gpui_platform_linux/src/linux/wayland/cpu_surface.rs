@@ -172,6 +172,88 @@ impl Drop for Buffer {
     }
 }
 
+pub(super) struct DragIcon {
+    pub(super) surface: wl_surface::WlSurface,
+    viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
+    _buffer: Buffer,
+}
+
+impl DragIcon {
+    pub(super) fn new(globals: &Globals, picture: &gpui::DragPicture, scale: f32) -> Option<Self> {
+        let pixels = picture.to_premultiplied_bgra()?;
+        // Without a viewport each buffer side must be a multiple of the integer scale.
+        let integer = if globals.viewporter.is_none() && globals.compositor.version() >= 3 {
+            scale.round().clamp(1., 4096.) as u32
+        } else {
+            1
+        };
+        let size = picture
+            .bounds
+            .size
+            .map(|side| DevicePixels((side.0 as u32).next_multiple_of(integer) as i32));
+        let shape = Shape {
+            size,
+            format: wl_shm::Format::Argb8888,
+        };
+        let mut buffer = Buffer::new(shape, globals).ok()?;
+        let rows = pixels
+            .as_chunks::<4>()
+            .0
+            .chunks(picture.bounds.size.width.0 as usize);
+        for (row, input) in buffer
+            .memory
+            .pixels()
+            .chunks_mut(size.width.0 as usize)
+            .zip(rows)
+        {
+            for (out, bgra) in row.iter_mut().zip(input) {
+                *out = u32::from_le_bytes(*bgra);
+            }
+        }
+        let surface = globals.compositor.create_surface(&globals.qh, ());
+        let viewport = globals
+            .viewporter
+            .as_ref()
+            .map(|manager| manager.get_viewport(&surface, &globals.qh, ()));
+        if integer > 1 {
+            surface.set_buffer_scale(integer as i32);
+        }
+        let scale = if viewport.is_some() {
+            scale
+        } else {
+            integer as f32
+        };
+        let bounds = picture
+            .bounds
+            .map(|px| (px.0 as f32 / scale).round() as i32);
+        if let Some(viewport) = &viewport {
+            viewport.set_destination(bounds.size.width.max(1), bounds.size.height.max(1));
+        }
+        let (x, y) = (bounds.origin.x, bounds.origin.y);
+        if surface.version() >= 5 {
+            surface.offset(x, y);
+            surface.attach(Some(&buffer.proxy), 0, 0);
+        } else {
+            surface.attach(Some(&buffer.proxy), x, y);
+        }
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        Some(Self {
+            surface,
+            viewport,
+            _buffer: buffer,
+        })
+    }
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        self.surface.destroy();
+    }
+}
+
 impl WaylandCpuSurface {
     pub(super) fn new(surface: wl_surface::WlSurface, globals: Globals) -> Self {
         Self {

@@ -1,9 +1,16 @@
 use crate::{
-    Bounds, Capslock, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ImageFormat,
-    Instant, Keystroke, Modifiers, Pixels, Point, Radians, Size, point, seal::Sealed,
+    Bounds, Capslock, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, DevicePixels,
+    ImageFormat, Instant, Keystroke, Modifiers, Pixels, Point, Radians, RenderImage, Size, point,
+    seal::Sealed,
 };
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
+use std::{
+    any::Any,
+    fmt::Debug,
+    ops::{Deref, Range},
+    path::PathBuf,
+    sync::Arc,
+};
 
 mod click_counter;
 mod held_buttons;
@@ -908,10 +915,96 @@ impl TextDrag {
     }
 }
 
+impl ExternalDragPayload {
+    /// The picture that the platform shows at the pointer, if the drag has one.
+    pub fn picture(&self) -> Option<&DragPicture> {
+        match self {
+            Self::Files(files) => files.picture(),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+/// A picture that the platform shows at the pointer of a native drag, also outside of the
+/// windows of the application.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DragPicture {
+    /// The picture. An animation shows its first frame.
+    pub image: Arc<RenderImage>,
+    /// Where the picture is, relative to the pointer. The image is stretched to it.
+    pub bounds: Bounds<DevicePixels>,
+}
+
+impl DragPicture {
+    /// The longest side that is handed to a platform, in device pixels.
+    const MAX_SIDE: i32 = 4096;
+
+    pub(crate) fn can_be_shown(&self) -> bool {
+        let Size { width, height } = self.bounds.size;
+        let sides = 1..=Self::MAX_SIDE;
+        sides.contains(&width.0) && sides.contains(&height.0) && self.image.as_bytes(0).is_some()
+    }
+
+    /// The pixels at the size of `bounds`, from top to bottom, as BGRA with colors multiplied by
+    /// their alpha. `None` if there is nothing to show or it is unreasonably large.
+    pub fn to_premultiplied_bgra(&self) -> Option<Vec<u8>> {
+        if !self.can_be_shown() {
+            return None;
+        }
+        let Size { width, height } = self.bounds.size;
+        let pixels = self.image.as_bytes(0)?.as_chunks::<4>().0;
+        let source = self.image.size(0);
+        let is_premultiplied = self.image.is_premultiplied(0);
+        let columns = covered(source.width, width)?;
+        let rows = covered(source.height, height)?;
+        let mut picture = Vec::with_capacity(columns.len() * rows.len() * 4);
+        for row in &rows {
+            for column in &columns {
+                // The average keeps the detail of a photo that is shown smaller than it is.
+                let mut sums = [0u64; 4];
+                for y in row.clone() {
+                    for &[blue, green, red, alpha] in
+                        &pixels[y * source.width.0 as usize..][column.clone()]
+                    {
+                        let weight = if is_premultiplied {
+                            255
+                        } else {
+                            u64::from(alpha)
+                        };
+                        for (sum, color) in sums.iter_mut().zip([blue, green, red]) {
+                            *sum += u64::from(color) * weight;
+                        }
+                        sums[3] += u64::from(alpha) * 255;
+                    }
+                }
+                let count = (row.len() * column.len()) as u64 * 255;
+                picture.extend(sums.map(|sum| ((sum + count / 2) / count) as u8));
+            }
+        }
+        Some(picture)
+    }
+}
+
+/// Which pixels of a side of an image each pixel of the stretched side shows.
+fn covered(from: DevicePixels, to: DevicePixels) -> Option<Vec<Range<usize>>> {
+    let (from, to) = (usize::try_from(from.0).ok()?, usize::try_from(to.0).ok()?);
+    (from > 0).then(|| {
+        (0..to)
+            .map(|at| {
+                let start = at * from / to;
+                start..((at + 1) * from / to).max(start + 1)
+            })
+            .collect()
+    })
+}
+
 /// Paths handed to the platform for a native file drag. Directory metadata is
 /// provided by the caller to avoid querying it when the platform drag starts.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
-pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
+pub struct FileDragPaths {
+    entries: SmallVec<[(PathBuf, bool); 2]>,
+    picture: Option<DragPicture>,
+}
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
@@ -920,8 +1013,8 @@ impl FileDragPaths {
     /// application receiving the drop would resolve them against its own. Paths that can't be
     /// resolved, such as empty ones, are left out.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(
-            entries
+        Self {
+            entries: entries
                 .into_iter()
                 .filter_map(|(path, is_directory)| {
                     if path.is_absolute() {
@@ -936,12 +1029,28 @@ impl FileDragPaths {
                     }
                 })
                 .collect(),
-        )
+            picture: None,
+        }
+    }
+
+    /// Shows one picture for all paths at the pointer, in place of what the platform shows for a
+    /// drag of files. The platform shows it over the source window too, in place of the view of the
+    /// drag.
+    pub fn with_picture(self, picture: DragPicture) -> Self {
+        Self {
+            picture: Some(picture),
+            ..self
+        }
+    }
+
+    /// The picture that the platform shows at the pointer.
+    pub fn picture(&self) -> Option<&DragPicture> {
+        self.picture.as_ref()
     }
 
     /// The dragged paths, each paired with whether it is a directory. Every path is absolute.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
-        &self.0
+        &self.entries
     }
 }
 
@@ -1156,6 +1265,8 @@ impl PlatformInput {
     }
 }
 
+#[cfg(test)]
+mod drag_picture_tests;
 #[cfg(test)]
 mod scroll_delta_tests;
 

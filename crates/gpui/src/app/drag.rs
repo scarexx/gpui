@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
+    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, DragPicture, Empty,
     ExternalContent, ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render,
     Window, WindowId,
 };
@@ -71,6 +71,8 @@ impl DragOwner {
 struct PlatformDrag {
     source_window: WindowId,
     state: PlatformDragState,
+    /// Whether the platform draws the picture of the drag, over the source window too.
+    shows_picture: bool,
 }
 
 enum PlatformDragState {
@@ -102,12 +104,20 @@ impl App {
     }
 
     /// Whether GPUI draws something at the pointer for the active drag. The platform draws the
-    /// files that another application drags.
+    /// files that another application drags, and the picture that a drag of ours gave it.
     pub(crate) fn draws_drag_preview(&self) -> bool {
+        let platform_shows_picture = || {
+            let platform = self.drag.platform.as_ref();
+            platform.is_some_and(|drag| drag.shows_picture)
+        };
         self.drag
             .active
             .as_ref()
-            .is_some_and(|drag| !matches!(drag.owner, DragOwner::ExternalTarget(_)))
+            .is_some_and(|drag| match drag.owner {
+                DragOwner::Source(_) => true,
+                DragOwner::ExternalTarget(_) => false,
+                DragOwner::PlatformSession => !platform_shows_picture(),
+            })
     }
 
     /// Gets the cursor style of the currently active drag operation.
@@ -224,8 +234,13 @@ impl App {
         if window.pointer_left || self.drag.pointer_window.is_some_and(|id| id != window_id) {
             return None;
         }
+        let draws_preview = self.draws_drag_preview();
         self.with_active_drag_hidden(|drag, cx| {
-            let mut element = drag.view.clone().into_any_element();
+            let mut element = if draws_preview {
+                drag.view.clone().into_any_element()
+            } else {
+                Empty.into_any_element()
+            };
             let offset = window.mouse_position() - drag.cursor_offset;
             element.prepaint_as_root(offset, AvailableSpace::min_size(), window, cx);
             element
@@ -311,6 +326,7 @@ impl App {
         self.drag.platform = Some(PlatformDrag {
             source_window: window.window_handle().window_id(),
             state: PlatformDragState::Suspended(drag.item),
+            shows_picture: payload.picture().is_some_and(DragPicture::can_be_shown),
         });
         window.refresh();
     }
@@ -435,10 +451,10 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext,
-        div, point, px,
+        AnyWindowHandle, Bounds, DevicePixels, FileDragPaths, FileDropEvent, ImageFrame,
+        InteractiveElement, RenderImage, Styled, TestAppContext, div, point, px, size,
     };
-    use std::path::PathBuf;
+    use std::{cell::Cell, path::PathBuf, rc::Rc};
 
     #[gpui::test]
     fn closing_source_during_drag_over_discards_restored_drag(cx: &mut TestAppContext) {
@@ -454,6 +470,7 @@ mod tests {
                     cursor_style: None,
                     external_payload_source: None,
                 }),
+                shows_picture: false,
             });
             cx.enter_platform_file_drag(source_window, Point::default(), ExternalPaths::default());
             assert!(cx.has_active_drag());
@@ -508,6 +525,73 @@ mod tests {
                 Some(3)
             );
         });
+    }
+
+    #[gpui::test]
+    fn a_drag_that_comes_back_shows_either_its_view_or_its_picture(cx: &mut TestAppContext) {
+        struct Preview(Rc<Cell<usize>>);
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                Empty
+            }
+        }
+
+        let cx = &mut cx.add_empty_window();
+        let pictured = |width| DragPicture {
+            image: RenderImage::from_frames([ImageFrame::from_bgra(
+                1,
+                1,
+                vec![255; 4],
+                Default::default(),
+            )
+            .unwrap()])
+            .into(),
+            bounds: Bounds::new(point(0, 0), size(width, 1)).map(DevicePixels),
+        };
+        for (picture, draws_view) in [
+            (None, true),
+            (Some(pictured(1)), false),
+            // The platform can't show it.
+            (Some(pictured(0)), true),
+        ] {
+            let views = Rc::new(Cell::new(0));
+            cx.update(|window, cx| {
+                let files = FileDragPaths::new([("/file.txt".into(), false)]);
+                let files = match picture {
+                    Some(picture) => files.with_picture(picture),
+                    None => files,
+                };
+                let item = AnyDrag {
+                    view: cx.new(|_| Preview(views.clone())).into(),
+                    value: Arc::new(()),
+                    cursor_offset: Point::default(),
+                    cursor_style: None,
+                    external_payload_source: Some(Box::new(|_, _| {
+                        Some(ExternalDragPayload::Files(files))
+                    })),
+                };
+                cx.start_local_drag(window.window_handle().window_id(), item);
+                assert!(cx.draws_drag_preview());
+                window.draw(cx).clear(cx);
+                assert_eq!(views.take(), 1);
+                cx.promote_active_drag(window, |_, _| true);
+                assert!(!cx.draws_drag_preview());
+            });
+            cx.simulate_event(FileDropEvent::Entered {
+                position: point(px(20.), px(20.)),
+                paths: ExternalPaths::default(),
+            });
+            cx.update(|window, cx| {
+                assert!(cx.has_active_drag());
+                assert_eq!(cx.draws_drag_preview(), draws_view);
+                views.take();
+                window.draw(cx).clear(cx);
+                assert_eq!(views.take(), usize::from(draws_view));
+            });
+            cx.simulate_event(FileDropEvent::Ended);
+        }
     }
 
     #[gpui::test]

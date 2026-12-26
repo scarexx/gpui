@@ -1,6 +1,7 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource,
+    drag_picture::drag_image,
     drawable_request::{Acquired, DrawableRequest},
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
@@ -2650,6 +2651,12 @@ impl PlatformWindow for MacWindow {
                 NSPoint::new(location.x - 16., location.y - 16.),
                 NSSize::new(32., 32.),
             );
+            let picture = payload
+                .picture()
+                .and_then(|picture| drag_image(picture, location, get_scale_factor(native_window)));
+            // One picture stands for all files. The first item shows it.
+            let mut contents: Option<&AnyObject> =
+                picture.as_ref().map(|(image, _)| (**image).as_ref());
 
             if let Some(text) = text {
                 let contents = NSPasteboardItem::new();
@@ -2684,6 +2691,12 @@ impl PlatformWindow for MacWindow {
                     NSDraggingItem::alloc(),
                     pasteboard_writer,
                 );
+
+                if let Some((_, frame)) = picture {
+                    item.setDraggingFrame_contents(frame, contents.take());
+                    let _: () = msg_send![dragging_items, addObject: Retained::as_ptr(&item)];
+                    continue;
+                }
 
                 // Resolve drag images lazily via `imageComponentsProvider` (Apple's
                 // recommendation for large item counts), and by file *type* rather than

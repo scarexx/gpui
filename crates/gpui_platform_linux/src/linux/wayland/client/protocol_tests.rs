@@ -786,3 +786,70 @@ fn a_popup_without_a_size_has_a_valid_viewport() {
     let set_destination = wp_viewport::REQ_SET_DESTINATION_OPCODE;
     assert_eq!(session.last_request(viewport, set_destination), [1, 1]);
 }
+
+#[test]
+fn drag_picture_follows_the_surface_scale_and_ends_with_the_drag() {
+    use wayland_client::protocol::wl_buffer;
+    for (version, end) in [
+        (4, wl_data_source::EVT_CANCELLED_OPCODE),
+        (6, wl_data_source::EVT_DND_FINISHED_OPCODE),
+    ] {
+        let mut session = Session::connect_to_version(
+            version,
+            &[
+                ("wl_data_device_manager", 3),
+                ("wp_viewporter", 1),
+                ("wp_fractional_scale_manager_v1", 1),
+            ],
+        );
+        let window = session.open_window(1, WindowKind::Normal);
+        let manager = session.bound("wp_fractional_scale_manager_v1");
+        let scale = session.last_request(
+            manager,
+            wp_fractional_scale_manager_v1::REQ_GET_FRACTIONAL_SCALE_OPCODE,
+        )[0];
+        session.emit(
+            scale,
+            wp_fractional_scale_v1::EVT_PREFERRED_SCALE_OPCODE,
+            &[180],
+        );
+        assert!(window.start_external_drag(&crate::linux::platform::pictured_files()));
+        let manager = session.bound("wl_data_device_manager");
+        let device =
+            session.last_request(manager, wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE)[0];
+        let drag = session.last_request(device, wl_data_device::REQ_START_DRAG_OPCODE);
+        let icon = drag[2];
+        assert_ne!(icon, 0);
+        let attach = session.last_request(icon, wl_surface::REQ_ATTACH_OPCODE);
+        let offset = if version >= 5 {
+            session.last_request(icon, wl_surface::REQ_OFFSET_OPCODE)
+        } else {
+            attach[1..].to_vec()
+        };
+        assert_eq!(offset, [(-8i32) as u32, (-6i32) as u32]);
+        let viewport = session.last_request(
+            session.bound("wp_viewporter"),
+            wp_viewporter::REQ_GET_VIEWPORT_OPCODE,
+        );
+        assert_eq!(viewport[1], icon);
+        assert_eq!(
+            session.last_request(viewport[0], wp_viewport::REQ_SET_DESTINATION_OPCODE),
+            [32, 20]
+        );
+        assert_eq!(
+            session.requests(icon, wl_surface::REQ_COMMIT_OPCODE).len(),
+            1
+        );
+        session.emit(drag[0], end, &[]);
+        assert_eq!(
+            session.requests(icon, wl_surface::REQ_DESTROY_OPCODE).len(),
+            1
+        );
+        assert_eq!(
+            session
+                .requests(attach[0], wl_buffer::REQ_DESTROY_OPCODE)
+                .len(),
+            1
+        );
+    }
+}

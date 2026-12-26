@@ -425,16 +425,22 @@ fn isolated_display_a_window_that_closes_takes_its_files_back() {
     let mut display = Display::connect();
     let window = display.open_window(1);
     let target = Target::open(200);
-    drag_out(&mut display, &window);
+    drag_payload_out(
+        &mut display,
+        &window,
+        &crate::linux::platform::pictured_files(),
+    );
     xdotool(&["mousemove", "250", "50"]);
     display.wait_until("the files are over the target", || {
         target.heard() == ["enter", "position"]
     });
+    assert!(display.client.0.0.borrow().drag_icon.is_some());
     drop(window);
     display.wait_until("the files leave the target", || {
         target.heard() == ["enter", "position", "leave"]
     });
     assert!(display.client.0.0.borrow().file_drag.is_none());
+    assert!(display.client.0.0.borrow().drag_icon.is_none());
     xdotool(&["mouseup", "1"]);
 }
 
@@ -589,7 +595,12 @@ fn isolated_display_a_lost_release_ends_a_drag_of_files() {
             .start_external_drag(&ExternalDragPayload::Files(Default::default()))
     );
 
-    drag_out(&mut display, &window);
+    drag_payload_out(
+        &mut display,
+        &window,
+        &crate::linux::platform::pictured_files(),
+    );
+    assert!(display.client.0.0.borrow().drag_icon.is_some());
     let motion = |buttons| {
         Event::XinputMotion(xinput::MotionEvent {
             event: window.id,
@@ -600,7 +611,75 @@ fn isolated_display_a_lost_release_ends_a_drag_of_files() {
     assert!(display.client.handle_file_drag_out(&motion(1 << 1)));
     assert_eq!(ended(&window), 0);
     assert!(display.client.handle_file_drag_out(&motion(0)));
+    assert!(display.client.0.0.borrow().drag_icon.is_none());
     assert_eq!(ended(&window), 1);
     assert!(!display.client.handle_file_drag_out(&motion(0)));
     xdotool(&["mouseup", "1"]);
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_drag_picture_tracks_the_pointer_above_the_target() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let target = Target::open(200);
+    let c = &target.connection;
+    let root = c.setup().roots[0].root;
+    c.set_input_focus(InputFocus::PARENT, window.id, x11rb::CURRENT_TIME)
+        .unwrap();
+    target.sync();
+    for cancel in [false, true] {
+        target.heard.borrow_mut().clear();
+        window.input.borrow_mut().clear();
+        drag_payload_out(
+            &mut display,
+            &window,
+            &crate::linux::platform::pictured_files(),
+        );
+        xdotool(&["mousemove", "250", "50"]);
+        display.wait_until("target under the drag picture", || {
+            target.heard() == ["enter", "position"]
+        });
+        let children = c.query_tree(root).unwrap().reply().unwrap().children;
+        let icon = *children.last().unwrap();
+        let geometry = || c.get_geometry(icon).unwrap().reply().unwrap();
+        let g = geometry();
+        assert_eq!((g.x, g.y, g.width, g.height), (238, 41, 48, 30));
+        let pixel = c
+            .get_image(xproto::ImageFormat::Z_PIXMAP, icon, 0, 0, 1, 1, u32::MAX)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(&pixel.data[..3], &[30, 80, 220]);
+        assert_eq!(
+            c.query_pointer(root).unwrap().reply().unwrap().child,
+            target.window
+        );
+        xdotool(&["mousemove", "260", "60"]);
+        display.wait_until("picture moves", || {
+            geometry().x == 248 && geometry().y == 51
+        });
+        if cancel {
+            xdotool(&["key", "Escape"]);
+        } else {
+            xdotool(&["mouseup", "1"]);
+        }
+        display.wait_until("drag ends", || {
+            target.heard();
+            ended(&window) == 1
+        });
+        assert!(
+            !c.query_tree(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .children
+                .contains(&icon)
+        );
+        if cancel {
+            xdotool(&["mouseup", "1"]);
+        } else {
+            assert_eq!(target.heard(), ["enter", "position", "drop"]);
+        }
+    }
 }
