@@ -7,6 +7,7 @@ mod hinted_sizes;
 mod paint_graph;
 #[cfg(test)]
 mod surface_size_tests;
+mod svg_glyph;
 mod wgpu_atlas;
 #[cfg(all(test, target_os = "linux"))]
 mod wgpu_atlas_memory_tests;

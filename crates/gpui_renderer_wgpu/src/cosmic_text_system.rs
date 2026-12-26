@@ -56,7 +56,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     color_bitmap::ColorBitmaps,
     hinted_outlines::{HintedOutlines, OutlineKey},
-    paint_graph,
+    paint_graph, svg_glyph,
 };
 use simple_line::SimpleWords;
 
@@ -332,6 +332,15 @@ impl Rasterizer {
         );
         // A glyph that can't be drawn gets its plain outline below.
         if let Some(Some(image)) = image.log_err() {
+            self.scratch_image = image;
+            return Ok(true);
+        }
+        if let Some(image) = svg_glyph::render(
+            raster_font.font.data(),
+            raster_font.font.as_peniko().index,
+            glyph_id,
+            pixel_size * params.scale_factor,
+        ) {
             self.scratch_image = image;
             return Ok(true);
         }
@@ -3602,8 +3611,9 @@ fn face_info_into_properties(
     }
 }
 
-/// The glyphs of a face drawn in color: swash draws `COLR` version 0 layers and bitmaps, and
-/// `paint_graph` draws `COLR` version 1 paint graphs if the face has TrueType outlines.
+/// The glyphs of a face drawn in color: swash draws `COLR` version 0 layers and bitmaps,
+/// `paint_graph` draws `COLR` version 1 paint graphs if the face has TrueType outlines, and
+/// `svg_glyph` draws OpenType `SVG ` color glyphs.
 fn color_glyph_support(data: &[u8], face_index: u32) -> ColorGlyphSupport {
     let face = FontRef::from_index(data, face_index);
     let colr = if face.is_ok_and(|face| face.glyf().is_ok()) {
@@ -3614,7 +3624,7 @@ fn color_glyph_support(data: &[u8], face_index: u32) -> ColorGlyphSupport {
     ColorGlyphSupport {
         colr,
         bitmaps: ColorBitmapSupport::Drawn,
-        svg: ColorSvgSupport::NotDrawn,
+        svg: ColorSvgSupport::Drawn,
     }
 }
 
@@ -7639,3 +7649,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod svg_glyph_tests;
