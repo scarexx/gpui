@@ -4198,7 +4198,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use gpui::PinchEvent;
+        use gpui::{PinchEvent, Radians, degrees};
 
         this.send_pending_mouse_move();
         let client = this.get_client();
@@ -4235,13 +4235,19 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 let input = PlatformInput::Pinch(PinchEvent {
                     position,
                     delta: 0.0,
+                    rotation: Radians::default(),
                     modifiers: state.modifiers,
                     phase: TouchPhase::Started,
                 });
                 drop(state);
                 window.handle_input(input);
             }
-            zwp_pointer_gesture_pinch_v1::Event::Update { time: _, scale, .. } => {
+            zwp_pointer_gesture_pinch_v1::Event::Update {
+                time: _,
+                scale,
+                rotation,
+                ..
+            } => {
                 let new_absolute_scale = scale as f32;
                 let previous_scale = state.pinch_scale;
                 let zoom_delta = pinch_delta(previous_scale, new_absolute_scale);
@@ -4250,6 +4256,8 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 let input = PlatformInput::Pinch(PinchEvent {
                     position,
                     delta: zoom_delta,
+                    // Degrees clockwise since the last event, unlike the scale.
+                    rotation: degrees(rotation as f32),
                     modifiers: state.modifiers,
                     phase: TouchPhase::Moved,
                 });
@@ -4265,6 +4273,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 let input = PlatformInput::Pinch(PinchEvent {
                     position,
                     delta: 0.0,
+                    rotation: Radians::default(),
                     modifiers: state.modifiers,
                     phase: if cancelled == 0 {
                         TouchPhase::Ended

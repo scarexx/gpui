@@ -369,6 +369,7 @@ impl DirectManipulationEventHandler {
                     .push(PlatformInput::Pinch(PinchEvent {
                         position,
                         delta: 0.0,
+                        rotation: Radians::default(),
                         modifiers,
                         phase: TouchPhase::Ended,
                     }));
@@ -529,6 +530,7 @@ impl DirectManipulationEventHandler {
                     .push(PlatformInput::Pinch(PinchEvent {
                         position,
                         delta: 0.0,
+                        rotation: Radians::default(),
                         modifiers,
                         phase: TouchPhase::Started,
                     }));
@@ -561,6 +563,7 @@ impl DirectManipulationEventHandler {
                     .push(PlatformInput::Pinch(PinchEvent {
                         position,
                         delta: scale_delta - 1.0,
+                        rotation: Radians::default(),
                         modifiers,
                         phase: TouchPhase::Moved,
                     }));

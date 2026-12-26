@@ -387,8 +387,8 @@ fn send_event(
 mod pinch_target_wire {
     use super::{Rc, RefCell, RegistryEvent, TestClient, WEnum, WaylandWindow, wl_seat};
     use gpui::{
-        DispatchEventResult, Pixels, PlatformInput, PlatformWindow as _, Point, TouchPhase, point,
-        px,
+        DispatchEventResult, Pixels, PlatformInput, PlatformWindow as _, Point, TouchPhase,
+        degrees, point, px,
     };
     use wayland_client::protocol::wl_pointer;
     use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1 as pinch;
@@ -462,6 +462,10 @@ mod pinch_target_wire {
         }
 
         fn update(&self, time: u32, scale: f64) {
+            self.update_turned(time, scale, 0.0);
+        }
+
+        fn update_turned(&self, time: u32, scale: f64, rotation: f64) {
             self.client.send(
                 &self.pinch,
                 pinch::Event::Update {
@@ -469,7 +473,7 @@ mod pinch_target_wire {
                     dx: 0.0,
                     dy: 0.0,
                     scale,
-                    rotation: 0.0,
+                    rotation,
                 },
             );
         }
@@ -642,6 +646,40 @@ mod pinch_target_wire {
         test.end(6, TouchPhase::Ended);
 
         assert_eq!(&*pinches_b.borrow(), &[]);
+    }
+
+    #[test]
+    fn reports_each_turn_since_the_last_event() {
+        let test = PinchTargetTest::connect();
+        let window = test.client.open_window();
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let steps = steps.clone();
+            move |input| {
+                if let PlatformInput::Pinch(event) = input {
+                    let step = (event.phase, event.delta, event.rotation);
+                    steps.borrow_mut().push(step);
+                }
+                DispatchEventResult::default()
+            }
+        }));
+        test.begin(&window, 1);
+        test.update_turned(2, 1.0, 30.0);
+        test.update_turned(3, 1.5, 30.0);
+        test.update_turned(4, 1.5, -12.5);
+        test.update(5, 1.5);
+        test.end(6, TouchPhase::Ended);
+        assert_eq!(
+            &*steps.borrow(),
+            &[
+                (TouchPhase::Started, 0.0, degrees(0.0)),
+                (TouchPhase::Moved, 0.0, degrees(30.0)),
+                (TouchPhase::Moved, 0.5, degrees(30.0)),
+                (TouchPhase::Moved, 0.0, degrees(-12.5)),
+                (TouchPhase::Moved, 0.0, degrees(0.0)),
+                (TouchPhase::Ended, 0.0, degrees(0.0)),
+            ]
+        );
     }
 
     #[test]

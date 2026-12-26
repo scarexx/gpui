@@ -1,8 +1,8 @@
 use gpui::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    NavigationDirection, PinchEvent, Pixels, PlatformInput, PressureStage, ScrollDelta,
-    ScrollEvent, ScrollSource, TouchPhase, point, px,
+    NavigationDirection, PinchEvent, Pixels, PlatformInput, PressureStage, Radians, ScrollDelta,
+    ScrollEvent, ScrollSource, TouchPhase, degrees, point, px,
 };
 
 use crate::{
@@ -278,17 +278,23 @@ pub(crate) unsafe fn platform_input_from_native(
                     _ => None,
                 }
             }
-            NSEventType::Magnify => window_height.map(|window_height| {
+            NSEventType::Magnify | NSEventType::Rotate => window_height.map(|window_height| {
                 let phase = touch_phase(native_event.phase());
 
-                let magnification = native_event.magnification() as f32;
+                let (delta, rotation) = if event_type == NSEventType::Rotate {
+                    // AppKit reports degrees counterclockwise.
+                    (0., degrees(-native_event.rotation()))
+                } else {
+                    (native_event.magnification() as f32, Radians::default())
+                };
 
                 PlatformInput::Pinch(PinchEvent {
                     position: point(
                         px(native_event.locationInWindow().x as f32),
                         window_height - px(native_event.locationInWindow().y as f32),
                     ),
-                    delta: magnification,
+                    delta,
+                    rotation,
                     modifiers: read_modifiers(native_event),
                     phase,
                 })
@@ -659,7 +665,7 @@ fn utf16_decodes_as_ascii(units: &[u16]) -> bool {
 mod tests {
     use super::*;
     use gpui::{KeyBinding, NoAction};
-    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventType, CGScrollEventUnit};
 
     #[test]
     fn scroll_reports_every_gesture_phase() {
@@ -691,6 +697,49 @@ mod tests {
                 panic!("expected a scroll event");
             };
             assert_eq!(scroll.touch_phase, expected, "phase {scroll_phase}");
+        }
+    }
+
+    #[test]
+    fn a_turn_without_a_zoom_is_a_clockwise_pinch() {
+        // `CGEventTypes.h` doesn't name the type and the fields of gestures.
+        const GESTURE: CGEventType = CGEventType(29);
+        const KIND: CGEventField = CGEventField(110);
+        const AMOUNT: CGEventField = CGEventField(113);
+        const PHASE: CGEventField = CGEventField(132);
+        const TURN: i64 = 5;
+        const ZOOM: i64 = 8;
+
+        for (kind, amount, delta, rotation) in [
+            (TURN, 12.5, 0., degrees(-12.5)),
+            (TURN, -90., 0., degrees(90.)),
+            (ZOOM, 0.25, 0.25, degrees(0.)),
+        ] {
+            for (phase, expected) in [
+                (1, TouchPhase::Started),
+                (2, TouchPhase::Moved),
+                (4, TouchPhase::Ended),
+                (8, TouchPhase::Cancelled),
+            ] {
+                let event = CGEvent::new(None).unwrap();
+                CGEvent::set_type(Some(&event), GESTURE);
+                CGEvent::set_integer_value_field(Some(&event), KIND, kind);
+                CGEvent::set_integer_value_field(Some(&event), PHASE, phase);
+                CGEvent::set_double_value_field(Some(&event), AMOUNT, amount);
+                let event = NSEvent::eventWithCGEvent(&event).unwrap();
+                // SAFETY: `event` is a live `NSEvent` for the whole call.
+                let input = unsafe {
+                    platform_input_from_native(
+                        Retained::as_ptr(&event).cast_mut().cast(),
+                        Some(px(100.)),
+                    )
+                };
+                let Some(PlatformInput::Pinch(pinch)) = input else {
+                    panic!("expected a pinch");
+                };
+                assert_eq!(pinch.phase, expected, "phase {phase}");
+                assert_eq!((pinch.delta, pinch.rotation), (delta, rotation));
+            }
         }
     }
 

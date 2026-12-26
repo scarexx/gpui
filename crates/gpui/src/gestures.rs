@@ -16,8 +16,8 @@ use smallvec::SmallVec;
 
 use crate::{
     Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent, TouchId,
-    TouchPhase, point, px,
+    Pixels, Point, Radians, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent,
+    TouchId, TouchPhase, point, px, radians,
 };
 
 pub(crate) const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
@@ -494,7 +494,8 @@ const VELOCITY_MIN_SPAN: Duration = Duration::from_millis(1);
 const VELOCITY_MAX_SAMPLES: usize = 20;
 
 /// Fingers closer than this, in pixels, count as this far apart, so that a pinch cannot
-/// zoom without bounds when they meet.
+/// zoom without bounds when they meet. They don't turn either: so close together, a small
+/// movement looks like a large angle.
 const MIN_PINCH_DISTANCE: f64 = 8.;
 
 /// The portable recognizer behind raw touch input: it watches the
@@ -589,19 +590,34 @@ impl Pinch {
         (first.position + second.position) / 2.
     }
 
-    fn distance(&self) -> f64 {
+    /// The way from the first touch to the second.
+    fn span(&self) -> Point<Pixels> {
         let [first, second] = self.touches;
-        (first.position - second.position)
-            .magnitude()
-            .max(MIN_PINCH_DISTANCE)
+        second.position - first.position
     }
 
-    fn step(&self, delta: f32, phase: TouchPhase) -> RecognizedTouchGesture {
+    /// The zoom and the turn that take the touches from one span to another.
+    fn change(from: Point<Pixels>, to: Point<Pixels>) -> (f32, Radians) {
+        let [from_distance, to_distance] =
+            [from, to].map(|span| span.magnitude().max(MIN_PINCH_DISTANCE));
+        let rotation = if from_distance.min(to_distance) > MIN_PINCH_DISTANCE {
+            let [from, to] = [from, to].map(|span| span.map(f32::from));
+            let sine = from.x * to.y - from.y * to.x;
+            let cosine = from.x * to.x + from.y * to.y;
+            radians(sine.atan2(cosine))
+        } else {
+            Radians::default()
+        };
+        ((to_distance / from_distance - 1.) as f32, rotation)
+    }
+
+    fn step(&self, delta: f32, rotation: Radians, phase: TouchPhase) -> RecognizedTouchGesture {
         RecognizedTouchGesture::Pinch {
             start_position: self.start_position,
             event: PinchEvent {
                 position: Self::midpoint(self.touches),
                 delta,
+                rotation,
                 modifiers: Modifiers::default(),
                 phase,
             },
@@ -614,7 +630,7 @@ impl Pinch {
         event: &TouchEvent,
         recognized: &mut SmallVec<[RecognizedTouchGesture; 2]>,
     ) -> Option<PinchTouch> {
-        let distance = self.distance();
+        let span = self.span();
         let [first, second] = &mut self.touches;
         let (touch, other) = if first.id == event.id {
             (first, *second)
@@ -629,13 +645,13 @@ impl Pinch {
         };
         if moved {
             touch.position = event.position;
-            let delta = self.distance() / distance - 1.;
-            recognized.push(self.step(delta as f32, TouchPhase::Moved));
+            let (delta, rotation) = Self::change(span, self.span());
+            recognized.push(self.step(delta, rotation, TouchPhase::Moved));
         }
         match event.phase {
             TouchPhase::Started | TouchPhase::Moved => None,
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                recognized.push(self.step(0., event.phase));
+                recognized.push(self.step(0., Radians::default(), event.phase));
                 Some(other)
             }
         }
@@ -784,7 +800,7 @@ impl TouchGestureRecognizer {
                         position: event.position,
                     };
                     let pinch = Pinch::new([first, second]);
-                    recognized.push(pinch.step(0., TouchPhase::Started));
+                    recognized.push(pinch.step(0., Radians::default(), TouchPhase::Started));
                     self.state = TouchGestureState::Pinching(pinch);
                 }
             }
@@ -1129,7 +1145,9 @@ impl TouchGestureRecognizer {
                 }))
             }
             TouchGestureState::Idle | TouchGestureState::Resting(_) => None,
-            TouchGestureState::Pinching(pinch) => Some(pinch.step(0., TouchPhase::Cancelled)),
+            TouchGestureState::Pinching(pinch) => {
+                Some(pinch.step(0., Radians::default(), TouchPhase::Cancelled))
+            }
         }
     }
 
@@ -1496,7 +1514,7 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{degrees, point, size};
 
     #[test]
     fn ongoing_scroll_locks_to_dominant_axis() {
@@ -3140,6 +3158,42 @@ mod tests {
                 start,
                 &[(TouchPhase::Moved, (100. + x) / 2., 100., delta)],
             );
+        }
+    }
+
+    #[test]
+    fn two_touches_turn_clockwise_around_each_other() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        for (id, x) in [(1, 100.), (2, 200.)] {
+            recognizer.handle_event(&touch_event(TouchId(id), TouchPhase::Started, x, 100.));
+        }
+        for (id, phase, x, y, expected) in [
+            // From the right of the other touch to below it, at the same distance.
+            (2, TouchPhase::Moved, 100., 200., &[(0., 90.)][..]),
+            // On past the direction where the angle of the pair changes its sign.
+            (2, TouchPhase::Moved, 0., 100., &[(0., 90.)]),
+            (2, TouchPhase::Moved, 100., 0., &[(0., 90.)]),
+            // The other touch turns the pair as well, here back.
+            (1, TouchPhase::Moved, 200., 0., &[(0., -90.)]),
+            // Farther apart in the same direction is no turn.
+            (1, TouchPhase::Moved, 300., 0., &[(1., 0.)]),
+            // Touches that meet and pass each other don't turn.
+            (1, TouchPhase::Moved, 103., 3., &[(-0.96, 0.)]),
+            (1, TouchPhase::Moved, 0., 0., &[(11.5, 0.)]),
+            (1, TouchPhase::Ended, 100., 100., &[(0., -90.), (0., 0.)]),
+        ] {
+            let recognized = recognizer.handle_event(&touch_event(TouchId(id), phase, x, y));
+            assert_eq!(recognized.len(), expected.len(), "{recognized:?}");
+            for (recognized, (delta, turn)) in recognized.iter().zip(expected) {
+                let RecognizedTouchGesture::Pinch { event, .. } = recognized else {
+                    panic!("expected a pinch, got {recognized:?}");
+                };
+                assert!((event.delta - delta).abs() < 1e-5, "{event:?}");
+                assert!(
+                    (event.rotation - degrees(*turn)).0.abs() < 1e-5,
+                    "{event:?}"
+                );
+            }
         }
     }
 

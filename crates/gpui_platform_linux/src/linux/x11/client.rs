@@ -2655,6 +2655,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
                     delta: 0.0,
+                    rotation: gpui::Radians::default(),
                     modifiers,
                     phase: gpui::TouchPhase::Started,
                 }));
@@ -2675,6 +2676,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
                     delta: zoom_delta,
+                    rotation: pinch_rotation(event.delta_angle),
                     modifiers,
                     phase: gpui::TouchPhase::Moved,
                 }));
@@ -2691,6 +2693,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
                     delta: 0.0,
+                    rotation: gpui::Radians::default(),
                     modifiers,
                     phase: pinch_end_phase(event.flags),
                 }));
@@ -4244,6 +4247,11 @@ fn pinch_end_phase(flags: xinput::GesturePinchEventFlags) -> gpui::TouchPhase {
     }
 }
 
+/// XInput reports how far the fingers turned since the last event, in degrees clockwise.
+fn pinch_rotation(delta_angle: xinput::Fp1616) -> gpui::Radians {
+    gpui::degrees(delta_angle as f32 / 65536.0)
+}
+
 fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
     const FP1616_DIVISOR: f32 = (1_u32 << 16) as f32;
     point(
@@ -5548,6 +5556,12 @@ mod tests {
             pinch_end_phase(xinput::GesturePinchEventFlags::default()),
             gpui::TouchPhase::Ended
         );
+    }
+
+    #[test]
+    fn pinch_rotation_decodes_signed_degrees() {
+        assert_eq!(pinch_rotation(45 << 16), gpui::degrees(45.0));
+        assert_eq!(pinch_rotation(-(3 << 15)), gpui::degrees(-1.5));
     }
 
     #[test]

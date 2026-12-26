@@ -1,6 +1,6 @@
 use crate::{
     Bounds, Capslock, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ImageFormat,
-    Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
+    Instant, Keystroke, Modifiers, Pixels, Point, Radians, Size, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
@@ -642,8 +642,8 @@ impl Default for ScrollDelta {
     }
 }
 
-/// A pinch gesture event, generated when the user performs a pinch-to-zoom
-/// gesture on a trackpad or with two fingers on a touchscreen.
+/// A pinch gesture event, generated when the user zooms or turns something with
+/// two fingers on a trackpad or on a touchscreen.
 ///
 #[derive(Clone, Debug, Default)]
 pub struct PinchEvent {
@@ -654,6 +654,13 @@ pub struct PinchEvent {
     /// Positive values indicate zooming in, negative values indicate zooming out.
     /// For example, 0.1 represents a 10% zoom increase.
     pub delta: f32,
+
+    /// How far the fingers turned since the last event of the gesture.
+    /// Positive values are clockwise, as in
+    /// [`TransformationMatrix::rotate`](crate::TransformationMatrix::rotate).
+    /// The fingers can turn without zooming, with a `delta` of zero.
+    /// Always zero for a touchpad on Windows, which reports no angle.
+    pub rotation: Radians,
 
     /// The modifiers that were held down during the pinch gesture.
     pub modifiers: Modifiers,

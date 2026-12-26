@@ -18,8 +18,8 @@ use gpui::{
     ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowKind,
-    WindowParams, WindowVisibility, point, px, size,
+    TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks,
+    WindowKind, WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -178,6 +178,10 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(magnifyWithEvent:),
+                handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(rotateWithEvent:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
@@ -704,6 +708,7 @@ struct MacWindowState {
     key_equivalent_skipped_input_context: bool,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
     left_mouse_down_control: Option<bool>,
+    pinch_parts: PinchParts,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     native_titlebar_visible: bool,
@@ -1246,6 +1251,7 @@ impl MacWindow {
                     key_equivalent_skipped_input_context: false,
                     last_left_mouse_down_event: None,
                     left_mouse_down_control: None,
+                    pinch_parts: PinchParts::default(),
                     synthetic_drag_counter: 0,
                     traffic_light_position: titlebar
                         .as_ref()
@@ -3398,6 +3404,31 @@ extern "C" fn handle_key_event(
     }
 }
 
+/// AppKit reports the zoom and the turn of the same two fingers as separate gestures, each with
+/// phases of its own. They make one pinch, which starts with the first and ends with the last.
+#[derive(Default)]
+struct PinchParts {
+    magnifies: bool,
+    rotates: bool,
+}
+
+impl PinchParts {
+    /// The phase of the pinch for a `phase` of the part that `event_type` reports.
+    fn join(&mut self, event_type: NSEventType, phase: TouchPhase) -> TouchPhase {
+        let (part, other) = if event_type == NSEventType::Rotate {
+            (&mut self.rotates, self.magnifies)
+        } else {
+            (&mut self.magnifies, self.rotates)
+        };
+        match phase {
+            TouchPhase::Started => *part = true,
+            TouchPhase::Moved => {}
+            TouchPhase::Ended | TouchPhase::Cancelled => *part = false,
+        }
+        if other { TouchPhase::Moved } else { phase }
+    }
+}
+
 fn normalize_control_click(event: &mut PlatformInput, left_mouse_down_control: &mut Option<bool>) {
     match event {
         PlatformInput::MouseDown(event) if event.button == MouseButton::Left => {
@@ -3514,6 +3545,9 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             _ => None,
         };
         normalize_control_click(&mut event, &mut lock.left_mouse_down_control);
+        if let PlatformInput::Pinch(pinch) = &mut event {
+            pinch.phase = lock.pinch_parts.join(native_event_type, pinch.phase);
+        }
         if let PlatformInput::MouseDown(event) = &mut event
             && event.button == MouseButton::Left
             && lock.first_mouse
@@ -5049,6 +5083,36 @@ mod tests {
             assert_eq!(up.modifiers.control, up_control && !down_control);
             assert_eq!(up.click_count, if down_control { 1 } else { 2 });
             assert_eq!(left_mouse_down_control, None);
+        }
+    }
+
+    #[test]
+    fn a_zoom_and_a_turn_make_one_pinch() {
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+        let (zoom, turn) = (NSEventType::Magnify, NSEventType::Rotate);
+        let mut parts = PinchParts::default();
+        for (event_type, phase, expected) in [
+            (zoom, Started, Started),
+            (zoom, Moved, Moved),
+            (zoom, Ended, Ended),
+            (turn, Started, Started),
+            (turn, Moved, Moved),
+            (turn, Cancelled, Cancelled),
+            // The turn begins during the zoom and outlasts it.
+            (zoom, Started, Started),
+            (turn, Started, Moved),
+            (zoom, Moved, Moved),
+            (zoom, Ended, Moved),
+            (turn, Moved, Moved),
+            (turn, Ended, Ended),
+            // The system cancels both.
+            (turn, Started, Started),
+            (zoom, Started, Moved),
+            (turn, Cancelled, Moved),
+            (zoom, Cancelled, Cancelled),
+            (zoom, Started, Started),
+        ] {
+            assert_eq!(parts.join(event_type, phase), expected);
         }
     }
 
