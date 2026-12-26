@@ -544,6 +544,7 @@ pub(crate) struct Painter {
     shadows: Shadows,
     paths: Paths,
     covers: Vec<Cover>,
+    covers_bounds: DamageRegion,
     visible: Vec<DamageRegion>,
 }
 
@@ -622,12 +623,18 @@ impl Painter {
         }
         let min_batch = after.map_or(0, |(batch, _)| batch + 1);
         for (number, batch) in frame.batches.0.iter().enumerate().skip(min_batch).rev() {
-            if !batch.has_opaque_cover || batch.bounds.intersect(part).is_empty() {
+            if !batch.has_opaque_cover || batch.bounds.intersect(part).area() < min_area {
                 continue;
             }
             match batch.primitives {
                 Primitives::Quads(quads) => {
                     for (index, quad) in quads.iter().enumerate().rev() {
+                        let size = quad.bounds.size;
+                        if (size.width.as_f32() + 1.0) * (size.height.as_f32() + 1.0)
+                            < min_area as f32
+                        {
+                            continue;
+                        }
                         if let Some(inside) = quad::opaque_part(quad, part)
                             && inside.area() >= min_area
                         {
@@ -762,6 +769,12 @@ impl Painter {
         // one step instead of fragmenting them around smaller overlapping quads first.
         self.covers
             .sort_unstable_by_key(|cover| std::cmp::Reverse(cover.inside.area()));
+        self.covers_bounds = self
+            .covers
+            .iter()
+            .fold(DamageRegion::default(), |union, cover| {
+                union.union(cover.inside)
+            });
     }
 
     fn ensure_covers(
@@ -779,12 +792,35 @@ impl Painter {
 
     #[inline(always)]
     fn is_completely_hidden(&self, place: (usize, usize), area: DamageRegion) -> bool {
+        if self.covers.is_empty() || self.covers_bounds.intersect(area) != area {
+            return false;
+        }
         // The largest covers come first, and one that is smaller than `area` can't hide it.
         let pixels = area.area();
         self.covers
             .iter()
             .take_while(|cover| cover.inside.area() >= pixels)
             .any(|cover| (cover.batch, cover.index) > place && cover.inside.intersect(area) == area)
+    }
+
+    /// Upper bound on pixels of `area` hidden by later covers, or `None` if a single later cover
+    /// hides all of `area`.
+    fn later_cover_upper_bound(&self, place: (usize, usize), area: DamageRegion) -> Option<i64> {
+        if self.covers.is_empty() || self.covers_bounds.intersect(area).is_empty() {
+            return Some(0);
+        }
+        let mut hidden = 0i64;
+        for cover in &self.covers {
+            if (cover.batch, cover.index) <= place {
+                continue;
+            }
+            let hit = cover.inside.intersect(area);
+            if hit == area {
+                return None;
+            }
+            hidden += hit.area();
+        }
+        Some(hidden)
     }
 
     /// Writes the visible parts of `area` for the primitive at `place` into `self.visible`.
@@ -853,6 +889,9 @@ impl Painter {
     ) -> bool {
         self.ensure_covers(covers_ready, frame, first_batch, part);
         self.visible.clear();
+        if self.covers.is_empty() || self.covers_bounds.intersect(batch_bounds).is_empty() {
+            return false;
+        }
         for cover in &self.covers {
             if cover.batch <= batch_index {
                 continue;
@@ -948,6 +987,42 @@ impl Painter {
                                 color.a > 0.0 && area.area() >= threshold
                             });
                             if split_candidate {
+                                let is_sharp_solid = quad.border_widths == Edges::default()
+                                    && quad.corner_radii == Corners::default()
+                                    && solid_color.is_some();
+                                if let Some(color) = solid_color
+                                    && color.a >= 1.0
+                                {
+                                    self.ensure_covers(&mut covers_ready, frame, first_batch, part);
+                                    let Some(hidden_upper) =
+                                        self.later_cover_upper_bound(place, area)
+                                    else {
+                                        continue;
+                                    };
+                                    let min_hidden = if is_sharp_solid {
+                                        area.area() / 2
+                                    } else {
+                                        area.area() / 3
+                                    };
+                                    if hidden_upper < min_hidden {
+                                        if is_sharp_solid {
+                                            let wash = Wash::new(blend::color(color));
+                                            for (_, row) in canvas.rows(area) {
+                                                wash.blend(row);
+                                            }
+                                        } else {
+                                            quad::draw(
+                                                quad,
+                                                &mut self.shapes,
+                                                &mut self.strips,
+                                                &mut self.ramps,
+                                                canvas,
+                                                region,
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                }
                                 self.compute_visible(
                                     &mut covers_ready,
                                     frame,
@@ -959,10 +1034,7 @@ impl Painter {
                                 if self.visible.is_empty() {
                                     continue;
                                 }
-                                if quad.border_widths == Edges::default()
-                                    && quad.corner_radii == Corners::default()
-                                    && let Some(color) = solid_color
-                                {
+                                if is_sharp_solid && let Some(color) = solid_color {
                                     let wash = Wash::new(blend::color(color));
                                     if color.a >= 1.0
                                         && (self.visible.len() > 6
@@ -1535,6 +1607,101 @@ mod tests {
                 actual == reference,
                 "rendered pixels differed from unculled reference under {plan:?}"
             );
+        }
+    }
+
+    #[test]
+    fn dense_card_grid_and_subpixel_boundary_cover_match_unculled_reference() {
+        use crate::CpuRenderer;
+        use gpui::{Background, BorderStyle, ContentMask, Primitive, point, rgba, size};
+
+        const W: usize = 640;
+        const H: usize = 400;
+        let full = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(W as f32), ScaledPixels(H as f32)),
+        );
+        let mask = ContentMask { bounds: full };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: full,
+            content_mask: mask,
+            background: Background::from(rgba(0x1115_1cff)),
+            ..Quad::default()
+        }));
+        // Grid of 64 opaque bordered cards covering `area >= COVERED` without overlapping.
+        for r in 0..8 {
+            for c in 0..8 {
+                let bounds = Bounds::new(
+                    point(
+                        ScaledPixels(8.0 + c as f32 * 78.0),
+                        ScaledPixels(8.0 + r as f32 * 48.0),
+                    ),
+                    size(ScaledPixels(70.0), ScaledPixels(42.0)),
+                );
+                scene.insert_primitive(Primitive::from(Quad {
+                    bounds,
+                    content_mask: mask,
+                    background: Background::from(rgba(0x1f2b_3aff)),
+                    corner_radii: if (r + c) % 2 == 0 {
+                        Corners::all(ScaledPixels(8.0))
+                    } else {
+                        Corners::default()
+                    },
+                    border_widths: Edges::all(ScaledPixels(1.0)),
+                    border_color: rgba(0x3a4d_63ff).into(),
+                    border_style: BorderStyle::Solid,
+                    ..Quad::default()
+                }));
+            }
+        }
+        // Subpixel-aligned cover whose `covered` area exceeds `width * height` right near half-band.
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(80.4), ScaledPixels(60.4)),
+                size(ScaledPixels(400.2), ScaledPixels(320.2)),
+            ),
+            content_mask: mask,
+            background: Background::from(rgba(0x2836_48ff)),
+            ..Quad::default()
+        }));
+        scene.finish();
+
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        let mut renderer = CpuRenderer::default();
+        let mut reference = vec![0u32; W * H];
+        renderer.draw_regions(
+            &scene,
+            Canvas::new(&mut reference, W, H),
+            &[whole],
+            Plan {
+                threads: 1,
+                rows: 2,
+            },
+        );
+        for plan in [
+            Plan {
+                threads: 1,
+                rows: usize::MAX,
+            },
+            Plan {
+                threads: 1,
+                rows: 64,
+            },
+            Plan {
+                threads: 4,
+                rows: 64,
+            },
+        ] {
+            let mut actual = vec![0u32; W * H];
+            renderer.draw_regions(&scene, Canvas::new(&mut actual, W, H), &[whole], plan);
+            assert_eq!(actual, reference, "mismatch under {plan:?}");
         }
     }
 }

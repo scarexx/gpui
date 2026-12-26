@@ -133,10 +133,14 @@ impl<'a> BackgroundPaint<'a> {
 
     pub(crate) fn solid(color: Hsla) -> Self {
         let color = blend::color(color);
+        let channels = blend::channels(color);
         Self::Solid {
             color,
             wash: Wash::new(color),
-            four: Four::new([color; 4]),
+            four: Four {
+                channels: [channels; 4],
+                alpha: [color[3]; 4],
+            },
         }
     }
 
@@ -164,6 +168,7 @@ impl Paint for BackgroundPaint<'_> {
         blend::blend_covered(pixels, channels, alpha, coverage);
     }
 
+    #[inline(never)]
     fn fill_uniform(&mut self, row: &mut [u32], x: i32, y: i32, coverage: f32) {
         match self {
             Self::Solid { color, .. } => {

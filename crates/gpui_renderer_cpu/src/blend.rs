@@ -18,7 +18,7 @@ pub(crate) type Channels = [u16; 4];
 pub(crate) const FULL: u16 = 0xff01;
 
 /// Rounds a channel with 8 bits after the point, and adds what two products lose on average.
-const ROUND: u16 = 0x80 + 1;
+pub(crate) const ROUND: u16 = 0x80 + 1;
 
 /// How many pixels a [`Pattern`] repeats.
 const PATTERN: usize = 16;
@@ -384,38 +384,45 @@ pub(crate) fn blend_mask(
     weight: impl Fn(u16) -> u16 + Copy,
 ) {
     let (blocks, rest) = strengths.as_chunks();
-    for (pixels, strengths) in pixels.as_chunks_mut().0.iter_mut().zip(blocks) {
-        if *strengths != [0; 4] {
-            blend_strengths(pixels, channels, *strengths, weight);
-        }
+    if !blocks.is_empty() {
+        blend_strength_blocks(pixels.as_chunks_mut().0, channels, blocks, weight);
     }
     if !rest.is_empty() {
-        with_four(pixels, strengths.len() - rest.len(), |pixels| {
-            blend_strengths(pixels, channels, four_or_fewer(rest), weight);
-        });
+        let tail = four_or_fewer(rest);
+        if tail != [0; 4] {
+            with_four(pixels, strengths.len() - rest.len(), |pixels| {
+                blend_strength_blocks(std::array::from_mut(pixels), channels, &[tail], weight);
+            });
+        }
     }
 }
 
 /// Not inlined on ARM for the same reason as [`blend_weighted`].
 #[cfg_attr(target_arch = "x86_64", inline(always))]
 #[cfg_attr(not(target_arch = "x86_64"), inline(never))]
-fn blend_strengths(
-    pixels: &mut [u32; 4],
+fn blend_strength_blocks(
+    pixels: &mut [[u32; 4]],
     channels: Channels,
-    strengths: [u16; 4],
+    blocks: &[[u16; 4]],
     weight: impl Fn(u16) -> u16,
 ) {
-    let (colors, strengths) = ([channels; 4], each_channel(strengths));
-    let mut bytes = pixels.map(u32::to_le_bytes);
-    for ((byte, color), strength) in bytes
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(colors.as_flattened())
-        .zip(strengths.as_flattened())
-    {
-        *byte = mix(*color, weight(*strength), *byte);
+    let colors = [channels; 4];
+    for (pixels, strengths) in pixels.iter_mut().zip(blocks) {
+        if *strengths == [0; 4] {
+            continue;
+        }
+        let weights = each_channel(strengths.map(&weight));
+        let mut bytes = pixels.map(u32::to_le_bytes);
+        for ((byte, color), weight) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(colors.as_flattened())
+            .zip(weights.as_flattened())
+        {
+            *byte = mix(*color, *weight, *byte);
+        }
+        *pixels = bytes.map(u32::from_le_bytes);
     }
-    *pixels = bytes.map(u32::from_le_bytes);
 }
 
 /// Copies up to four values and fills up with zeros.

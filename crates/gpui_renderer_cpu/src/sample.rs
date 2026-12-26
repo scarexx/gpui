@@ -49,6 +49,30 @@ impl Texel for u8 {
         ((first << 8).wrapping_add(change).wrapping_add(128) >> 8) as u8
     }
 
+    fn mix_rows(row: &mut [Self], above: &[Self], below: &[Self], weight: u16) {
+        let len = row.len();
+        let inv = 256 - weight;
+        let (blocks, rest) = row.as_chunks_mut::<16>();
+        let (above_blocks, above_rest) = above[..len].as_chunks::<16>();
+        let (below_blocks, below_rest) = below[..len].as_chunks::<16>();
+        for ((out, a), b) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
+            for i in 0..16 {
+                out[i] = ((u16::from(a[i]) * inv + u16::from(b[i]) * weight + 128) >> 8) as u8;
+            }
+        }
+        let (quads, rest) = rest.as_chunks_mut::<4>();
+        let (above_quads, above_rest) = above_rest.as_chunks::<4>();
+        let (below_quads, below_rest) = below_rest.as_chunks::<4>();
+        for ((out, a), b) in quads.iter_mut().zip(above_quads).zip(below_quads) {
+            for i in 0..4 {
+                out[i] = ((u16::from(a[i]) * inv + u16::from(b[i]) * weight + 128) >> 8) as u8;
+            }
+        }
+        for ((out, &a), &b) in rest.iter_mut().zip(above_rest).zip(below_rest) {
+            *out = ((u16::from(a) * inv + u16::from(b) * weight + 128) >> 8) as u8;
+        }
+    }
+
     /// The same with 16 bits per texel, which makes a loop of these several times faster.
     #[inline(always)]
     fn mean(upper: [Self; 2], lower: [Self; 2]) -> Self {
@@ -1349,6 +1373,25 @@ mod tests {
                         got[i],
                         above[i].mix(below[i], weight),
                         "mix_rows len={len} w={weight} i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn u8_mix_rows_matches_scalar_mix_across_all_lengths_and_weights() {
+        let above: Vec<u8> = (0..41).map(|i| (i * 37 + 11) as u8).collect();
+        let below: Vec<u8> = (0..41).map(|i| (i * 53 + 201) as u8).collect();
+        for len in 0..=41 {
+            let mut got = vec![0u8; len];
+            for weight in [0u16, 1, 63, 127, 128, 129, 192, 255, 256] {
+                u8::mix_rows(&mut got, &above[..len], &below[..len], weight);
+                for i in 0..len {
+                    assert_eq!(
+                        got[i],
+                        above[i].mix(below[i], weight),
+                        "u8::mix_rows len={len} w={weight} i={i}"
                     );
                 }
             }

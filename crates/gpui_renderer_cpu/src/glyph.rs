@@ -26,11 +26,15 @@ pub(crate) struct Glyphs {
     /// Memory for sprites that don't show their tile as it is.
     coverage: Vec<u8>,
     subpixel_coverage: Vec<u32>,
+    /// Reusable horizontally-mixed rows for 2D shifted glyphs.
+    row_scratch: [Vec<u8>; 2],
 }
 
 /// A text color with the weight that every coverage gives it, for each channel of a pixel.
 struct Ink {
     channels: [Channels; 4],
+    /// Precomputed pixel when monochrome `coverage == 255` has `weight == FULL`.
+    opaque: Option<u32>,
     /// One table for all channels. Subpixel glyphs have three, one for each subpixel, whose weights
     /// are only in the channel of that subpixel, so that joining them gives the weights of a pixel.
     weights: Vec<[Channels; 256]>,
@@ -43,6 +47,7 @@ impl Default for Glyphs {
             inks: Cache::default(),
             coverage: Vec::new(),
             subpixel_coverage: Vec::new(),
+            row_scratch: [Vec::new(), Vec::new()],
         }
     }
 }
@@ -61,6 +66,7 @@ impl Glyphs {
         let mut last_slot = 0;
         let stride = canvas.stride();
         let mut buffer = std::mem::take(&mut self.coverage);
+        let mut scratch = std::mem::take(&mut self.row_scratch);
         for sprite in sprites {
             if sprite.color.a <= 0.0 {
                 continue;
@@ -78,13 +84,14 @@ impl Glyphs {
             let Some(tile) = tiles.monochrome(&sprite.tile) else {
                 continue;
             };
-            if let Some(tile) = place_area(
+            if let Some(tile) = place_area_with_scratch(
                 tile,
                 &sprite.bounds,
                 &transformed,
                 &sprite.transformation,
                 area,
                 &mut buffer,
+                Some(&mut scratch),
             ) {
                 let color_bits = color_key(sprite.color);
                 let slot = if last_color == Some(color_bits) {
@@ -103,6 +110,7 @@ impl Glyphs {
             }
         }
         self.coverage = buffer;
+        self.row_scratch = scratch;
     }
 
     #[inline(never)]
@@ -204,14 +212,20 @@ impl Ink {
                 weights
             })
         };
+        let channels = blend::channels(color);
+        let weights = if is_subpixel {
+            // The window stays as transparent as it is.
+            vec![weights(b, 0..1), weights(g, 1..2), weights(r, 2..3)]
+        } else {
+            vec![weights(brightness, 0..4)]
+        };
+        let opaque = (!is_subpixel && weights[0][255][0] == blend::FULL).then(|| {
+            u32::from_le_bytes(channels.map(|channel| blend::mix(channel, blend::FULL, 0)))
+        });
         Self {
-            channels: [blend::channels(color); 4],
-            weights: if is_subpixel {
-                // The window stays as transparent as it is.
-                vec![weights(b, 0..1), weights(g, 1..2), weights(r, 2..3)]
-            } else {
-                vec![weights(brightness, 0..4)]
-            },
+            channels: [channels; 4],
+            opaque,
+            weights,
         }
     }
 
@@ -220,11 +234,19 @@ impl Ink {
         let [weights] = self.weights.as_slice() else {
             return;
         };
+        let opaque = self.opaque;
         for_each_block(pixels, stride, tile, |pixels, coverage| {
-            if *coverage != [0; BLOCK] {
-                let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
-                blend::blend_looked_up(pixels, &self.channels, &weights);
+            if *coverage == [0; BLOCK] {
+                return;
             }
+            if let Some(opaque) = opaque
+                && *coverage == [u8::MAX; BLOCK]
+            {
+                *pixels = [opaque; BLOCK];
+                return;
+            }
+            let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
+            blend::blend_looked_up(pixels, &self.channels, &weights);
         });
     }
 
@@ -380,6 +402,26 @@ fn place_area<'a, T: GlyphTexel>(
     area: DamageRegion,
     buffer: &'a mut Vec<T>,
 ) -> Option<Tile<'a, T>> {
+    place_area_with_scratch(
+        tile,
+        bounds,
+        transformed,
+        transformation,
+        area,
+        buffer,
+        None,
+    )
+}
+
+fn place_area_with_scratch<'a, T: GlyphTexel>(
+    tile: Tile<'a, T>,
+    bounds: &Bounds<ScaledPixels>,
+    transformed: &Bounds<ScaledPixels>,
+    transformation: &TransformationMatrix,
+    area: DamageRegion,
+    buffer: &'a mut Vec<T>,
+    scratch: Option<&mut [Vec<T>; 2]>,
+) -> Option<Tile<'a, T>> {
     let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
     if xy != 0.0 || yx != 0.0 {
         return rotate(tile, bounds, transformation, area, buffer);
@@ -434,15 +476,48 @@ fn place_area<'a, T: GlyphTexel>(
         });
         return Some(scaled);
     }
+    if T::FAST_UNIFORM_COLUMNS
+        && let Some(uniform) = UniformColumns::new(columns.clone(), left, width, tile.width)
+    {
+        let mut local = [Vec::new(), Vec::new()];
+        let [above, below] = scratch.unwrap_or(&mut local);
+        let mut cached = [None::<u32>; 2];
+        let mut rows_iter = Position::along(rows, top, height, tile.height);
+        let scaled = Tile::build(buffer, across, down, |_, row| {
+            let y = rows_iter.next().unwrap_or_default();
+            if y.weight == 0 || y.first == y.second {
+                if cached[0] == Some(y.first) {
+                    row.copy_from_slice(&above[..across]);
+                } else if cached[1] == Some(y.first) {
+                    row.copy_from_slice(&below[..across]);
+                } else {
+                    uniform.mix_row(row, tile.row(y.first as usize));
+                }
+                return;
+            }
+            if above.len() < across {
+                above.resize(across, T::default());
+            }
+            if below.len() < across {
+                below.resize(across, T::default());
+            }
+            if cached[1] == Some(y.first) {
+                std::mem::swap(above, below);
+                cached.swap(0, 1);
+            }
+            if cached[0] != Some(y.first) {
+                cached[0] = Some(y.first);
+                uniform.mix_row(&mut above[..across], tile.row(y.first as usize));
+            }
+            if cached[1] != Some(y.second) {
+                cached[1] = Some(y.second);
+                uniform.mix_row(&mut below[..across], tile.row(y.second as usize));
+            }
+            T::mix_rows(row, &above[..across], &below[..across], y.weight);
+        });
+        return Some(scaled);
+    }
     if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
-        if T::FAST_UNIFORM_COLUMNS
-            && let Some(columns) = UniformColumns::new(columns.clone(), left, width, tile.width)
-        {
-            let scaled = Tile::build(buffer, across, down, |y, row| {
-                columns.mix_row(row, tile.row(start + y));
-            });
-            return Some(scaled);
-        }
         let columns = Columns::new(
             Position::along(columns, left, width, tile.width),
             tile.width,
@@ -1060,5 +1135,97 @@ mod tests {
             transformed_bounds(&shifted, sample_bounds),
             shifted.transform_bounds(sample_bounds)
         );
+    }
+
+    #[test]
+    fn shifted_2d_uniform_columns_and_opaque_mono_blocks_match_reference() {
+        let correction = GlyphCorrection::from_env();
+        let below: Vec<u32> = (0..64 * 40)
+            .map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(0x27d4_eb2d) & 0x00ff_ffff))
+            .collect();
+
+        // Heights 22 and 28 exercise 1-ULP vertical weights alongside fractional x and y shifts.
+        for (w, h) in [(14usize, 22usize), (11, 28), (18, 16)] {
+            let mut src_buf = Vec::new();
+            let tile = Tile::build(&mut src_buf, w, h, |y, row| {
+                for (x, texel) in row.iter_mut().enumerate() {
+                    *texel = if x >= 2 && x <= 7 && y >= 2 && y + 2 < h {
+                        255
+                    } else if x == 1 || y == 1 {
+                        ((x * 37 + y * 19) & 0xff) as u8
+                    } else {
+                        0
+                    };
+                }
+            });
+            let mut scratch = [Vec::new(), Vec::new()];
+            for (ox, oy) in [(3.35f32, 4.0f32), (3.65, 4.4), (0.0, 2.0)] {
+                let bounds = Bounds::new(
+                    point(ScaledPixels(ox), ScaledPixels(oy)),
+                    size(ScaledPixels(w as f32), ScaledPixels(h as f32)),
+                );
+                let region = DamageRegion {
+                    left: 0,
+                    top: 0,
+                    right: 64,
+                    bottom: 40,
+                };
+                let area = covered(&bounds, &ContentMask { bounds }, region);
+                let mut fast_buf = Vec::new();
+                let fast = place_area_with_scratch(
+                    tile,
+                    &bounds,
+                    &bounds,
+                    &TransformationMatrix::unit(),
+                    area,
+                    &mut fast_buf,
+                    Some(&mut scratch),
+                )
+                .unwrap();
+
+                let cols = Position::along(area.left..area.right, ox, w as f32, w);
+                let mut scaler = Scaler::new(cols, w);
+                let mut rows = Position::along(area.top..area.bottom, oy, h as f32, h);
+                let mut ref_buf = Vec::new();
+                let expected = Tile::build(&mut ref_buf, fast.width, fast.height, |_, row| {
+                    scaler.sample_row(&tile, rows.next().unwrap_or_default(), row);
+                });
+                for y in 0..fast.height {
+                    assert_eq!(
+                        fast.row(y),
+                        expected.row(y),
+                        "tile {w}x{h} at ({ox}, {oy}) row {y}"
+                    );
+                }
+
+                for color in COLORS {
+                    let ink = Ink::new(color, false, &correction);
+                    let mut got = below.clone();
+                    let pixels = &mut got[area.top as usize * 64 + area.left as usize..];
+                    with_whole_blocks(pixels, 64, &fast, |pixels, stride| {
+                        ink.blend_monochrome(pixels, stride, fast);
+                    });
+                    let mut want = below.clone();
+                    let channels = blend::channels(color);
+                    let table = &ink.weights[0];
+                    for y in 0..fast.height {
+                        for x in 0..fast.width {
+                            let cov = fast.row(y)[x];
+                            if cov == 0 {
+                                continue;
+                            }
+                            let idx = (area.top as usize + y) * 64 + area.left as usize + x;
+                            let mut bytes = want[idx].to_le_bytes();
+                            let w = table[usize::from(cov)];
+                            for c in 0..4 {
+                                bytes[c] = blend::mix(channels[c], w[c], bytes[c]);
+                            }
+                            want[idx] = u32::from_le_bytes(bytes);
+                        }
+                    }
+                    assert_eq!(got, want, "mono blend {w}x{h} ({ox},{oy}) {color:?}");
+                }
+            }
+        }
     }
 }

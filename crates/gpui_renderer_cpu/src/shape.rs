@@ -1,6 +1,6 @@
 //! Boxes with rounded corners and borders.
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, rc::Rc};
 
 use crate::DamageRegion;
 use crate::corner::CornerCurve;
@@ -17,13 +17,13 @@ use crate::{
 /// Finds out how boxes cover their pixels, and remembers their corners.
 #[derive(Default)]
 pub(crate) struct Shapes {
-    corners: Cache<Arc<Corner>, 10, 64>,
+    corners: Cache<Rc<Corner>, 10, 64>,
 }
 
 /// A box on the pixel grid.
 pub(crate) struct Shape {
     /// The left and the right corner at the top, and those at the bottom.
-    corners: [[Arc<Corner>; 2]; 2],
+    corners: [[Rc<Corner>; 2]; 2],
     /// The grid lines around the box.
     left: i32,
     top: i32,
@@ -125,6 +125,36 @@ impl Shapes {
         let offset_top = top - lines[1] as f32;
         let offset_right = lines[2] as f32 - right;
         let offset_bottom = lines[3] as f32 - bottom;
+        let middle = [
+            ceil(left + half_size[0] - 0.5),
+            ceil(top + half_size[1] - 0.5),
+        ];
+        if radii.top_left == radii.top_right
+            && radii.top_left == radii.bottom_left
+            && radii.top_left == radii.bottom_right
+            && border_left == border_right
+            && border_top == border_bottom
+            && offset_left == offset_right
+            && offset_top == offset_bottom
+        {
+            let corner_shape = shape(
+                radii.top_left,
+                [[border_left, border_top], [border_right, border_bottom]],
+                [offset_left, offset_top],
+            );
+            let corner = self
+                .corners
+                .get(corner_shape.key(), || Rc::new(Corner::new(&corner_shape)))
+                .clone();
+            return Shape {
+                corners: [[corner.clone(), corner.clone()], [corner.clone(), corner]],
+                left: lines[0],
+                top: lines[1],
+                right: lines[2],
+                bottom: lines[3],
+                middle,
+            };
+        }
         let corner_shapes = [
             shape(
                 radii.top_left,
@@ -150,7 +180,7 @@ impl Shapes {
         let mut get = |shape: &CornerShape| {
             let corner = self
                 .corners
-                .get(shape.key(), || Arc::new(Corner::new(shape)));
+                .get(shape.key(), || Rc::new(Corner::new(shape)));
             corner.clone()
         };
         let first = get(&corner_shapes[0]);
@@ -168,10 +198,7 @@ impl Shapes {
             top: lines[1],
             right: lines[2],
             bottom: lines[3],
-            middle: [
-                ceil(left + half_size[0] - 0.5),
-                ceil(top + half_size[1] - 0.5),
-            ],
+            middle,
         }
     }
 }
@@ -227,13 +254,19 @@ impl Shape {
 
     pub(crate) fn straight_rows(&self, area: &DamageRegion) -> [Range<i32>; 2] {
         let [top, bottom] = &self.corners;
-        let height = |[left, right]: &[Arc<Corner>; 2]| left.height().max(right.height());
+        let height = |[left, right]: &[Rc<Corner>; 2]| left.height().max(right.height());
         let start = self.top + height(top);
         let end = self.bottom - height(bottom);
         let start = start.min(self.middle[1]).max(area.top).min(area.bottom);
         let end = end.max(self.middle[1]).max(start).min(area.bottom);
         let center = self.middle[1].clamp(start, end);
         [start..center, center..end]
+    }
+
+    /// Whether the top and bottom halves share identical corners, so their straight rows match.
+    pub(crate) fn halves_match(&self) -> bool {
+        let [top, bottom] = &self.corners;
+        Rc::ptr_eq(&top[0], &bottom[0]) && Rc::ptr_eq(&top[1], &bottom[1])
     }
 
     /// The rows of `area` that show nothing but what is inside the box.

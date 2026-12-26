@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use crate::DamageRegion;
 use gpui::{BackgroundKind, BorderStyle, Bounds, Corners, Edges, Quad};
+use smallvec::SmallVec;
 
 use crate::{
     Canvas,
@@ -28,15 +29,21 @@ pub(crate) fn draw(
         return;
     }
     let has_border = quad.border_widths != Edges::default();
-    if !has_border
-        && quad.corner_radii == Corners::default()
+    if quad.corner_radii == Corners::default()
         && let Some(color) = quad.background.as_solid()
     {
-        let wash = Wash::new(blend::color(color));
-        for (_, row) in canvas.rows(area) {
-            wash.blend(row);
+        if !has_border {
+            let wash = Wash::new(blend::color(color));
+            for (_, row) in canvas.rows(area) {
+                wash.blend(row);
+            }
+            return;
         }
-        return;
+        if quad.border_style == BorderStyle::Solid
+            && draw_whole_sharp_bordered(quad, color, canvas, area)
+        {
+            return;
+        }
     }
     let shape = shapes.get(
         &quad.bounds,
@@ -51,6 +58,125 @@ pub(crate) fn draw(
     } else {
         shape.fill(&mut paint, canvas, area);
     }
+}
+
+/// Fast path for whole-pixel sharp solid quads with whole-pixel opaque solid borders.
+/// Matches [`Frame::draw`] bit-for-bit without corner cache lookups or per-row blending.
+fn draw_whole_sharp_bordered(
+    quad: &Quad,
+    bg_hsla: gpui::Hsla,
+    canvas: &mut Canvas<'_>,
+    area: DamageRegion,
+) -> bool {
+    let border_color = blend::color(quad.border_color);
+    if !border_color.iter().all(|c| c.is_finite()) || border_color[3] < 1.0 {
+        return false;
+    }
+    let Bounds { origin, size } = quad.bounds;
+    let [left, top, width, height] = [
+        origin.x.as_f32(),
+        origin.y.as_f32(),
+        size.width.as_f32(),
+        size.height.as_f32(),
+    ];
+    let bw = &quad.border_widths;
+    let [bl, bt, br, bb] = [
+        bw.left.as_f32(),
+        bw.top.as_f32(),
+        bw.right.as_f32(),
+        bw.bottom.as_f32(),
+    ];
+    let is_whole = |v: f32| v.is_finite() && v.abs() <= 1e6 && v.fract() == 0.0;
+    if !is_whole(left)
+        || !is_whole(top)
+        || !is_whole(width)
+        || !is_whole(height)
+        || width < 0.0
+        || height < 0.0
+        || !is_whole(bl)
+        || !is_whole(bt)
+        || !is_whole(br)
+        || !is_whole(bb)
+        || bl < 0.0
+        || bt < 0.0
+        || br < 0.0
+        || bb < 0.0
+        || bl * 2.0 > width
+        || br * 2.0 > width
+        || bt * 2.0 > height
+        || bb * 2.0 > height
+    {
+        return false;
+    }
+    let q_left = left as i32;
+    let q_top = top as i32;
+    let q_right = (left + width) as i32;
+    let q_bottom = (top + height) as i32;
+    // Match `Frame::wash` (opaque_pixel) on horizontal strips and `blend_neighbor_channels`
+    // (`upper_half(channels, FULL) + ROUND >> 8`) on side strips; bail if they could differ.
+    let border_wash_pixel = blend::opaque_pixel(border_color);
+    let border_ch = blend::channels(border_color);
+    let border_side_pixel = u32::from_le_bytes(
+        border_ch.map(|c| ((blend::upper_half(c, blend::FULL) + blend::ROUND) >> 8) as u8),
+    );
+    if border_wash_pixel != border_side_pixel {
+        return false;
+    }
+    let inner_left = q_left.saturating_add(bl as i32).min(q_right);
+    let inner_right = q_right.saturating_sub(br as i32).max(inner_left);
+    let inner_top = q_top.saturating_add(bt as i32).min(q_bottom);
+    let inner_bottom = q_bottom.saturating_sub(bb as i32).max(inner_top);
+
+    let bg_wash = Wash::new(blend::color(bg_hsla));
+    let top_band = area.top..inner_top.clamp(area.top, area.bottom);
+    let mid_band = top_band.end..inner_bottom.clamp(top_band.end, area.bottom);
+    let bot_band = mid_band.end..area.bottom;
+
+    if !top_band.is_empty() {
+        for (_, row) in canvas.rows(DamageRegion {
+            top: top_band.start,
+            bottom: top_band.end,
+            ..area
+        }) {
+            blend::fill(row, border_wash_pixel);
+        }
+    }
+    if !mid_band.is_empty() {
+        let left_end = inner_left.clamp(area.left, area.right);
+        let right_start = inner_right.clamp(left_end, area.right);
+        let left_len = (left_end - area.left) as usize;
+        let mid_len = (right_start - left_end) as usize;
+        let right_len = (area.right - right_start) as usize;
+        for (_, row) in canvas.rows(DamageRegion {
+            top: mid_band.start,
+            bottom: mid_band.end,
+            ..area
+        }) {
+            if left_len == 1 {
+                row[0] = border_side_pixel;
+            } else if left_len > 1 {
+                blend::fill(&mut row[..left_len], border_side_pixel);
+            }
+            if mid_len > 0 {
+                bg_wash.blend(&mut row[left_len..left_len + mid_len]);
+            }
+            if right_len == 1 {
+                row[left_len + mid_len] = border_side_pixel;
+            } else if right_len > 1 {
+                blend::fill(&mut row[left_len + mid_len..], border_side_pixel);
+            }
+        }
+    }
+    if !bot_band.is_empty() {
+        for (_, row) in canvas.rows(DamageRegion {
+            top: bot_band.start,
+            bottom: bot_band.end,
+            ..area
+        }) {
+            blend::fill(row, border_wash_pixel);
+        }
+    }
+    true
 }
 
 /// Whether a quad has an opaque background (solid or linear gradient).
@@ -169,9 +295,17 @@ impl Frame {
         }
         let plain = self.shape.plain_rows(&area);
         if plain.is_empty() {
-            for rows in [top, bottom.clone()] {
-                if !rows.is_empty() {
-                    self.draw_rows(paint, canvas, &area, rows);
+            if !top.is_empty()
+                && !bottom.is_empty()
+                && top.end == bottom.start
+                && self.shape.halves_match()
+            {
+                self.draw_rows(paint, canvas, &area, top.start..bottom.end);
+            } else {
+                for rows in [top, bottom.clone()] {
+                    if !rows.is_empty() {
+                        self.draw_rows(paint, canvas, &area, rows);
+                    }
                 }
             }
         } else {
@@ -200,6 +334,32 @@ impl Frame {
             if whole.is_empty() {
                 continue;
             }
+            if self.dashes.is_none()
+                && let BackgroundPaint::Solid { four, .. } = paint
+            {
+                if rows.len() > 1 {
+                    self.blend_solid_rows(
+                        four.channels[0],
+                        four.alpha[0],
+                        canvas,
+                        x,
+                        rows.clone(),
+                        whole,
+                        border,
+                    );
+                    continue;
+                }
+                if whole.len() <= 4 {
+                    self.blend_solid_short(
+                        four.channels[0],
+                        four.alpha[0],
+                        canvas.pixels_from(x, rows.start),
+                        whole,
+                        border,
+                    );
+                    continue;
+                }
+            }
             for y in rows.clone() {
                 let covers = whole.iter().zip(border);
                 let covers = covers.map(|(&whole, &border)| Cover { whole, border });
@@ -211,6 +371,18 @@ impl Frame {
                 continue;
             }
             let x = columns.start;
+            if cover.border == 0.0
+                && cover.whole == 1.0
+                && match paint {
+                    BackgroundPaint::Solid { color, .. } => color[3] >= 1.0 || color[3] <= 0.0,
+                    BackgroundPaint::Varied(_) => true,
+                }
+            {
+                for y in rows.clone() {
+                    paint.fill(&mut canvas.pixels_from(x, y)[..columns.len()], x, y);
+                }
+                continue;
+            }
             let wash = if self.dashes.is_some() && cover.border > 0.0 {
                 None
             } else {
@@ -252,6 +424,102 @@ impl Frame {
         });
         color[3] = alpha;
         Some(Wash::new(color))
+    }
+
+    /// Blends a short (1–4 pixel) non-dashed solid side on a single row inline, writing opaque
+    /// pixels directly and avoiding four-pixel SIMD setup for narrow corner edges.
+    #[inline(always)]
+    fn blend_solid_short(
+        &self,
+        bg_channels: Channels,
+        bg_alpha: f32,
+        pixels: &mut [u32],
+        whole: &[f32],
+        border: &[f32],
+    ) {
+        let border_channels = self.channels[0];
+        let border_alpha = self.color[3];
+        for (pixel, (&whole, &border)) in pixels.iter_mut().zip(whole.iter().zip(border)) {
+            let border_cov = border * border_alpha;
+            let w0 = blend::weight(border_cov);
+            let w1 = blend::weight((whole - border_cov) * bg_alpha);
+            let keep = blend::FULL.saturating_sub(w0 + w1);
+            if keep == 0 {
+                let bytes = std::array::from_fn(|c| {
+                    ((blend::upper_half(border_channels[c], w0)
+                        + blend::upper_half(bg_channels[c], w1)
+                        + blend::ROUND)
+                        >> 8) as u8
+                });
+                *pixel = u32::from_le_bytes(bytes);
+            } else {
+                let mut bytes = pixel.to_le_bytes();
+                for (c, byte) in bytes.iter_mut().enumerate() {
+                    let sum = blend::upper_half(border_channels[c], w0)
+                        + blend::upper_half(bg_channels[c], w1)
+                        + blend::upper_half(blend::widen(*byte), keep);
+                    *byte = ((sum + blend::ROUND) >> 8) as u8;
+                }
+                *pixel = u32::from_le_bytes(bytes);
+            }
+        }
+    }
+
+    /// Blends a row-invariant solid-background, non-dashed side across multiple rows by
+    /// precomputing the combined border+fill pixel (when opaque) or `(source, keep)` layers once.
+    #[expect(clippy::too_many_arguments)]
+    fn blend_solid_rows(
+        &self,
+        bg_channels: Channels,
+        bg_alpha: f32,
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        rows: std::ops::Range<i32>,
+        whole: &[f32],
+        border: &[f32],
+    ) {
+        let border_channels = self.channels[0];
+        let border_alpha = self.color[3];
+        let len = whole.len();
+        let mut sources: SmallVec<[Channels; 8]> = SmallVec::with_capacity(len);
+        let mut keeps: SmallVec<[Channels; 8]> = SmallVec::with_capacity(len);
+        let mut all_opaque = true;
+        for (&whole, &border) in whole.iter().zip(border) {
+            let border_cov = border * border_alpha;
+            let w0 = blend::weight(border_cov);
+            let w1 = blend::weight((whole - border_cov) * bg_alpha);
+            let keep = blend::FULL.saturating_sub(w0 + w1);
+            if keep != 0 {
+                all_opaque = false;
+            }
+            let source = std::array::from_fn(|c| {
+                blend::upper_half(border_channels[c], w0)
+                    + blend::upper_half(bg_channels[c], w1)
+                    + blend::ROUND
+            });
+            sources.push(source);
+            keeps.push([keep; 4]);
+        }
+        if all_opaque {
+            if len == 1 {
+                let pixel = u32::from_le_bytes(sources[0].map(|c| (c >> 8) as u8));
+                for y in rows {
+                    canvas.pixels_from(x, y)[0] = pixel;
+                }
+            } else {
+                let opaque: SmallVec<[u32; 8]> = sources
+                    .iter()
+                    .map(|src| u32::from_le_bytes(src.map(|c| (c >> 8) as u8)))
+                    .collect();
+                for y in rows {
+                    canvas.pixels_from(x, y)[..len].copy_from_slice(&opaque);
+                }
+            }
+        } else {
+            for y in rows {
+                blend::blend_row(&mut canvas.pixels_from(x, y)[..len], &sources, &keeps);
+            }
+        }
     }
 
     /// Draws pixels from column `x` on.
@@ -797,5 +1065,205 @@ mod tests {
             ..small
         };
         assert!(!covers_opaquely(&clipped_small, small_area));
+    }
+
+    #[test]
+    fn fast_bordered_quad_paths_match_frame_blend_bit_for_bit() {
+        use gpui::{Background, point, rgba, size};
+
+        const W: usize = 96;
+        const H: usize = 72;
+        let full = DamageRegion {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        let mask = gpui::ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(W as f32), ScaledPixels(H as f32)),
+            ),
+        };
+        let backdrop: Vec<u32> = (0..W * H)
+            .map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(0x9e37_79b9) & 0x00ff_ffff))
+            .collect();
+
+        let reference_draw = |quad: &Quad, region: DamageRegion| {
+            let mut pixels = backdrop.clone();
+            let mut canvas = Canvas::new(&mut pixels, W, H);
+            let mut shapes = Shapes::default();
+            let mut strips = Strips::default();
+            let mut ramps = Ramps::default();
+            let whole = covered(&quad.bounds, &quad.content_mask, region);
+            let area = canvas.cut(whole);
+            if !area.is_empty() {
+                let shape = shapes.get(
+                    &quad.bounds,
+                    &quad.corner_radii,
+                    crate::corner::curve!(quad),
+                    StraightEdges::Hard,
+                    Some(&quad.border_widths),
+                );
+                let mut paint = BackgroundPaint::new(
+                    &quad.background,
+                    &quad.bounds,
+                    whole,
+                    &mut strips,
+                    &mut ramps,
+                );
+                let frame = Frame::new(quad, shape);
+                // Force every row through the general single-row `Frame::blend` path.
+                for y in area.top..area.bottom {
+                    let Row { sides, middles } = frame.shape.row(y, &area);
+                    for Side { x, whole, border } in sides {
+                        if !whole.is_empty() {
+                            let covers = whole
+                                .iter()
+                                .zip(border)
+                                .map(|(&whole, &border)| Cover { whole, border });
+                            frame.blend(&mut paint, &mut canvas, x, y, covers);
+                        }
+                    }
+                    for Middle { columns, cover } in middles {
+                        if columns.is_empty() {
+                            continue;
+                        }
+                        let x = columns.start;
+                        let wash = if frame.dashes.is_some() && cover.border > 0.0 {
+                            None
+                        } else {
+                            frame.wash(cover, &paint)
+                        };
+                        if let Some(wash) = &wash {
+                            wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
+                        } else {
+                            frame.blend(
+                                &mut paint,
+                                &mut canvas,
+                                x,
+                                y,
+                                std::iter::repeat_n(cover, columns.len()),
+                            );
+                        }
+                    }
+                }
+            }
+            pixels
+        };
+
+        let cases = [
+            // Whole-pixel sharp opaque bordered (hits `draw_whole_sharp_bordered`).
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(6.0), ScaledPixels(5.0)),
+                    size(ScaledPixels(70.0), ScaledPixels(54.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x1f2b_3aff)),
+                border_widths: Edges::all(ScaledPixels(1.0)),
+                border_color: rgba(0x3a4d_63ff).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+            // Translucent bg + asymmetric whole borders (sidebar-like).
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(4.0), ScaledPixels(4.0)),
+                    size(ScaledPixels(60.0), ScaledPixels(50.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x1f2b_3a80)),
+                border_widths: Edges {
+                    top: ScaledPixels(2.0),
+                    right: ScaledPixels(1.0),
+                    bottom: ScaledPixels(0.0),
+                    left: ScaledPixels(3.0),
+                },
+                border_color: rgba(0x88aa_ccff).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+            // Wide single-side border exceeding half width (must fall back safely).
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(10.0), ScaledPixels(10.0)),
+                    size(ScaledPixels(20.0), ScaledPixels(20.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x2233_44ff)),
+                border_widths: Edges {
+                    left: ScaledPixels(16.0),
+                    ..Edges::default()
+                },
+                border_color: rgba(0xff44_22ff).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+            // Rounded opaque border + opaque bg (hits `blend_solid_rows`, `blend_solid_short`,
+            // `halves_match`, and opaque-interior fast path).
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(8.0), ScaledPixels(6.0)),
+                    size(ScaledPixels(72.0), ScaledPixels(56.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x2b52_78ff)),
+                corner_radii: Corners::all(ScaledPixels(12.0)),
+                border_widths: Edges::all(ScaledPixels(1.0)),
+                border_color: rgba(0x5577_99ff).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+            // Rounded translucent border + translucent bg.
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(9.5), ScaledPixels(7.25)),
+                    size(ScaledPixels(68.0), ScaledPixels(52.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x2b52_7899)),
+                corner_radii: Corners::all(ScaledPixels(10.0)),
+                border_widths: Edges::all(ScaledPixels(1.5)),
+                border_color: rgba(0xeecc_8888).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+        ];
+
+        let clips = [
+            full,
+            DamageRegion {
+                left: 12,
+                top: 9,
+                right: 68,
+                bottom: 51,
+            },
+            DamageRegion {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 18,
+            },
+        ];
+
+        for (case_idx, quad) in cases.iter().enumerate() {
+            for &clip in &clips {
+                let mut got = backdrop.clone();
+                let mut shapes = Shapes::default();
+                let mut strips = Strips::default();
+                let mut ramps = Ramps::default();
+                draw(
+                    quad,
+                    &mut shapes,
+                    &mut strips,
+                    &mut ramps,
+                    &mut Canvas::new(&mut got, W, H).limited(clip),
+                    full,
+                );
+                let expected = reference_draw(quad, clip);
+                assert_eq!(got, expected, "case {case_idx} clip {clip:?}");
+            }
+        }
     }
 }

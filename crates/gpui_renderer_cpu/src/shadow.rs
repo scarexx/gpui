@@ -1,7 +1,4 @@
-use std::{
-    ops::Range,
-    sync::{Arc, OnceLock},
-};
+use std::{cell::OnceCell, ops::Range, rc::Rc};
 
 use crate::DamageRegion;
 use crate::corner::CornerCurve;
@@ -27,7 +24,7 @@ pub(crate) struct Shadows {
     sides: [Layers; 2],
 }
 
-type BlurredCorners = Cache<Arc<BlurredCorner>, 7, 64>;
+type BlurredCorners = Cache<Rc<BlurredCorner>, 7, 64>;
 
 /// What an inset shadow leaves out.
 enum Hole {
@@ -210,7 +207,7 @@ struct BlurredBox {
 
 /// A corner on the pixel grid.
 struct PlacedCorner {
-    corner: Arc<BlurredCorner>,
+    corner: Rc<BlurredCorner>,
     /// The first column and row, seen from the middle of the box, where the corner bends.
     bend: [i32; 2],
     is_right: bool,
@@ -242,7 +239,7 @@ struct BlurredCorner {
     /// The strengths in the bend, row by row.
     bent: Vec<u16>,
     /// `straight` and `bent` from right to left, once a corner on the left needs them.
-    mirrored: OnceLock<[Vec<u16>; 2]>,
+    mirrored: OnceCell<[Vec<u16>; 2]>,
 }
 
 /// A bend with more columns than this keeps no strengths. They would take megabytes for each
@@ -250,7 +247,7 @@ struct BlurredCorner {
 const MAX_KEPT_COLUMNS: i32 = 1024;
 
 /// Everything that the strengths around a corner depend on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct BlurredCornerShape {
     /// How far from the edges the corner begins to bend, which the blur makes more.
     radius: f32,
@@ -349,10 +346,24 @@ impl BlurredBoxShape {
 impl BlurredBox {
     fn new(shadow: &Shadow, corners: &mut BlurredCorners) -> Self {
         let shape = BlurredBoxShape::new(shadow);
-        let mut place = |(shape, bend, is_right): (BlurredCornerShape, _, _)| {
-            let corner = corners.get(shape.key(), || Arc::new(BlurredCorner::new(shape)));
+        let first_shape = shape.corners[0][0].0;
+        let first = corners
+            .get(first_shape.key(), || {
+                Rc::new(BlurredCorner::new(first_shape))
+            })
+            .clone();
+        let mut place = |(corner_shape, bend, is_right): (BlurredCornerShape, _, _)| {
+            let corner = if corner_shape == first_shape {
+                first.clone()
+            } else {
+                corners
+                    .get(corner_shape.key(), || {
+                        Rc::new(BlurredCorner::new(corner_shape))
+                    })
+                    .clone()
+            };
             PlacedCorner {
-                corner: corner.clone(),
+                corner,
                 bend,
                 is_right,
             }
@@ -647,7 +658,7 @@ impl BlurredCorner {
                 outer,
                 straight: Vec::new(),
                 bent: Vec::new(),
-                mirrored: OnceLock::new(),
+                mirrored: OnceCell::new(),
             };
         }
         let BlurredCornerShape {
@@ -750,7 +761,7 @@ impl BlurredCorner {
             outer,
             straight,
             bent,
-            mirrored: OnceLock::new(),
+            mirrored: OnceCell::new(),
         }
     }
 
@@ -1049,7 +1060,7 @@ mod tests {
     fn straight_rows_look_like_the_others() {
         // The strengths change from 7 pixels in front of the bend on.
         let corners = [(0.5, 30), (0.4, 70)].map(|(peak, row)| {
-            let corner = Arc::new(BlurredCorner::new(BlurredCornerShape {
+            let corner = Rc::new(BlurredCorner::new(BlurredCornerShape {
                 radius: 20.0,
                 exponent: 2.0,
                 peak,
@@ -1126,7 +1137,7 @@ mod tests {
                 corner.bent = Vec::new();
             }
             PlacedCorner {
-                corner: Arc::new(corner),
+                corner: Rc::new(corner),
                 bend: [column, row],
                 is_right,
             }
@@ -1203,7 +1214,7 @@ mod tests {
             let computing = BlurredCorner {
                 straight: Vec::new(),
                 bent: Vec::new(),
-                mirrored: OnceLock::new(),
+                mirrored: OnceCell::new(),
                 ..corner
             };
             let outer = corner.outer;
