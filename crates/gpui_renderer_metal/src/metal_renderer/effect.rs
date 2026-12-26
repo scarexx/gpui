@@ -484,6 +484,9 @@ impl Effects {
     }
 
     /// Builds the pipelines and images that `steps` need.
+    ///
+    /// Every step and nested image is validated and compiled before any image uploads or encodes
+    /// GPU work, so a failing effect leaves the command buffer untouched.
     fn prepare(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -492,15 +495,23 @@ impl Effects {
         textures: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<()> {
-        self.prepare_steps(device, command_buffer, frame, textures, steps, None)
+        self.prepare_pipelines(
+            device,
+            command_buffer,
+            frame.pixelFormat(),
+            textures,
+            steps,
+            None,
+        )?;
+        self.prepare_images(device, command_buffer, steps)
     }
 
-    /// [`Self::prepare`], for the steps of an effect or of an [`EffectImage`].
-    fn prepare_steps(
+    /// Validates `steps` and builds their shaders and pipelines without encoding any GPU work.
+    fn prepare_pipelines(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
-        frame: &ProtocolObject<dyn MTLTexture>,
+        frame_format: MTLPixelFormat,
         textures: &[EffectTexture],
         steps: &[EffectStep],
         image_format: Option<EffectFormat>,
@@ -528,16 +539,15 @@ impl Effects {
                     target,
                     ..
                 } => {
-                    // Image pipelines are built when the image is written.
                     let format = match target {
-                        EffectTarget::Frame => Some(frame.pixelFormat()),
+                        EffectTarget::Frame => Some(frame_format),
                         EffectTarget::Texture { index, .. } => textures
                             .get(*index)
                             .map(|texture| pixel_format(texture.format)),
                         EffectTarget::Kept => step
                             .kept_image()
                             .map(|image| pixel_format(image.texture.format)),
-                        EffectTarget::Image => None,
+                        EffectTarget::Image => image_format.map(pixel_format),
                     };
                     if let Some(format) = format {
                         self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
@@ -549,7 +559,81 @@ impl Effects {
             }
             for binding in step.bindings() {
                 if let EffectBinding::Image(image) = binding {
-                    self.prepare_image(device, command_buffer, frame, image)?;
+                    self.prepare_image_pipelines(device, command_buffer, frame_format, image)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_image_pipelines(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame_format: MTLPixelFormat,
+        image: &Rc<EffectImage>,
+    ) -> Result<()> {
+        if self
+            .images
+            .get(&Rc::as_ptr(image))
+            .is_some_and(|cached| cached.readable_in(command_buffer))
+        {
+            return Ok(());
+        }
+        let description = &image.texture;
+        description.validate(MAX_SIZE)?;
+        match &image.contents {
+            EffectContents::Pixels(pixels) => {
+                let [width, height] = description.size;
+                let bytes_per_row = width as usize * description.format.bytes_per_texel() as usize;
+                anyhow::ensure!(
+                    width > 0 && pixels.len() == bytes_per_row * height as usize,
+                    "an effect image has {} bytes, but its size is {width}x{height}",
+                    pixels.len()
+                );
+            }
+            EffectContents::Kept => {
+                anyhow::ensure!(
+                    description.mip_levels == 1,
+                    "a kept image has one mip level"
+                );
+            }
+            EffectContents::Steps { textures, steps } => {
+                anyhow::ensure!(
+                    steps.iter().all(|step| !step.reads_frame()
+                        && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
+                    "an effect image can't use the frame"
+                );
+                anyhow::ensure!(
+                    steps.iter().all(|step| !matches!(
+                        step.target(),
+                        EffectTarget::Image if description.mip_levels != 1
+                    )),
+                    "steps can only write an effect image with one mip level"
+                );
+                self.prepare_pipelines(
+                    device,
+                    command_buffer,
+                    frame_format,
+                    textures,
+                    steps,
+                    Some(description.format),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_images(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        steps: &[EffectStep],
+    ) -> Result<()> {
+        for step in steps {
+            for binding in step.bindings() {
+                if let EffectBinding::Image(image) = binding {
+                    self.prepare_image(device, command_buffer, image)?;
                 }
             }
         }
@@ -560,7 +644,6 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
-        frame: &ProtocolObject<dyn MTLTexture>,
         image: &Rc<EffectImage>,
     ) -> Result<()> {
         let key = Rc::as_ptr(image);
@@ -572,7 +655,6 @@ impl Effects {
             return Ok(());
         }
         let description = &image.texture;
-        description.validate(MAX_SIZE)?;
         let written_by =
             matches!(image.contents, EffectContents::Steps { .. }).then(|| command_buffer.retain());
         let texture = match &image.contents {
@@ -616,34 +698,9 @@ impl Effects {
                 }
                 texture
             }
-            EffectContents::Kept => {
-                anyhow::ensure!(
-                    description.mip_levels == 1,
-                    "a kept image has one mip level"
-                );
-                new_effect_texture(device, description)?
-            }
+            EffectContents::Kept => new_effect_texture(device, description)?,
             EffectContents::Steps { textures, steps } => {
-                anyhow::ensure!(
-                    steps.iter().all(|step| !step.reads_frame()
-                        && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
-                    "an effect image can't use the frame"
-                );
-                anyhow::ensure!(
-                    steps.iter().all(|step| !matches!(
-                        step.target(),
-                        EffectTarget::Image if description.mip_levels != 1
-                    )),
-                    "steps can only write an effect image with one mip level"
-                );
-                self.prepare_steps(
-                    device,
-                    command_buffer,
-                    frame,
-                    textures,
-                    steps,
-                    Some(description.format),
-                )?;
+                self.prepare_images(device, command_buffer, steps)?;
                 let texture = new_effect_texture(device, description)?;
                 let scope = self.pool.push_scope();
                 let result = self.allocate(device, textures, steps).and_then(|textures| {
@@ -816,20 +873,26 @@ impl Effects {
         let EffectStep::Draw { target, area, .. } = step else {
             anyhow::bail!("not a draw");
         };
-        let kept = step
-            .kept_image()
-            .and_then(|image| self.images.get(&Rc::as_ptr(image)))
-            .map(|image| image.texture.clone());
-        let (texture, mip) = match target {
+        let (texture, mip, retain_target) = match target {
             EffectTarget::Texture { index, mip } => (
-                textures.get(*index).context("no such effect texture")?,
+                textures
+                    .get(*index)
+                    .context("no such effect texture")?
+                    .clone(),
                 *mip,
+                false,
             ),
-            EffectTarget::Kept => (kept.as_ref().context("no kept image to draw to")?, 0),
-            EffectTarget::Image => (image.context("no image to draw to")?, 0),
+            EffectTarget::Kept => (
+                step.kept_image()
+                    .and_then(|image| self.images.get(&Rc::as_ptr(image)))
+                    .map(|image| image.texture.clone())
+                    .context("no kept image to draw to")?,
+                0,
+                true,
+            ),
+            EffectTarget::Image => (image.context("no image to draw to")?.clone(), 0, true),
             EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
         };
-        let encoder = effect_render_encoder(command_buffer, texture, mip, area.is_none())?;
         let size = [
             (texture.width() >> mip).max(1) as u32,
             (texture.height() >> mip).max(1) as u32,
@@ -838,19 +901,26 @@ impl Effects {
             Some(area) => effect_scissor(*area, None, size[0], size[1]),
             None => Some([0, 0, size[0], size[1]]),
         };
-        let result = match scissor {
-            Some(scissor) => self.encode_draw(
-                device,
-                &encoder,
-                step,
-                texture.pixelFormat(),
-                scissor,
-                snapshot,
-                textures,
-                Some(texture),
-            ),
-            None => Ok(()),
+        let Some(scissor) = scissor else {
+            return Ok(());
         };
+        // Intermediate textures are already retained by `allocate`. Kept and image targets are
+        // render attachments that `step.resources()` does not bind, so retain them here for
+        // unretained command buffers.
+        if retain_target {
+            self.keep(&texture);
+        }
+        let encoder = effect_render_encoder(command_buffer, &texture, mip, area.is_none())?;
+        let result = self.encode_draw(
+            device,
+            &encoder,
+            step,
+            texture.pixelFormat(),
+            scissor,
+            snapshot,
+            textures,
+            Some(&texture),
+        );
         encoder.endEncoding();
         result
     }
@@ -871,7 +941,7 @@ impl Effects {
         if !runs.iter().any(is_ready) {
             return Ok(());
         }
-        let encoder = effect_render_encoder(command_buffer, frame, 0, false)?;
+        let mut encoder = None;
         let mut result = Ok(());
         'runs: for run in runs {
             while is_ready(run) {
@@ -893,9 +963,19 @@ impl Effects {
                     frame.height() as u32,
                 );
                 if let Some(scissor) = scissor {
+                    let encoder = match &mut encoder {
+                        Some(encoder) => encoder,
+                        None => match effect_render_encoder(command_buffer, frame, 0, false) {
+                            Ok(created) => encoder.insert(created),
+                            Err(error) => {
+                                result = Err(error);
+                                break 'runs;
+                            }
+                        },
+                    };
                     result = self.encode_draw(
                         device,
-                        &encoder,
+                        encoder,
                         step,
                         frame.pixelFormat(),
                         scissor,
@@ -913,7 +993,9 @@ impl Effects {
                 run.next += 1;
             }
         }
-        encoder.endEncoding();
+        if let Some(encoder) = encoder {
+            encoder.endEncoding();
+        }
         result
     }
 
@@ -1326,11 +1408,14 @@ fn validate(
                 EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
                     anyhow::ensure!(!values.is_empty(), "an empty buffer can't be bound")
                 }
+                EffectBinding::Target => anyhow::ensure!(
+                    matches!(step, EffectStep::Compute { .. }),
+                    "only a compute step's target is a storage texture"
+                ),
                 EffectBinding::Frame
                 | EffectBinding::FramePixel
                 | EffectBinding::Image(_)
-                | EffectBinding::LinearSampler
-                | EffectBinding::Target => {}
+                | EffectBinding::LinearSampler => {}
             }
         }
         let format = match step.target() {
@@ -2189,6 +2274,367 @@ mod tests {
         cb.commit();
         // Slots 2 and 3 reuse slots 0 and 1, so only 2 intermediate textures are pooled.
         assert_eq!(encoder.pooled().0, 2);
+        Ok(())
+    }
+
+    fn wait_until_released(weak: &objc2::rc::Weak<ProtocolObject<dyn MTLTexture>>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while objc2::rc::autoreleasepool(|_| weak.load().is_some()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retained effect target texture was not released after command buffer completion"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn unretained_command_buffer_retains_kept_and_drawn_image_targets() -> Result<()> {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+
+        let kept_command_buffer = renderer
+            .command_queue
+            .commandBufferWithUnretainedReferences()
+            .context("command buffer")?;
+        let kept_weak = objc2::rc::autoreleasepool(|_| -> Result<_> {
+            let mut encoder = EffectRenderer::new(&renderer.device);
+            let kept = test_effects::kept_image(SIZE);
+            encoder.encode(
+                &test_effects::keep(kept.clone()),
+                &frame,
+                &kept_command_buffer,
+            )?;
+            let weak =
+                objc2::rc::Weak::from_retained(&encoder.effects.images[&Rc::as_ptr(&kept)].texture);
+            drop(kept);
+            drop(encoder);
+            Ok(weak)
+        })?;
+        assert!(
+            kept_weak.load().is_some(),
+            "kept target texture was released before its unretained command buffer ran"
+        );
+        kept_command_buffer.commit();
+        kept_command_buffer.waitUntilCompleted();
+        assert_eq!(
+            kept_command_buffer.status(),
+            MTLCommandBufferStatus::Completed
+        );
+        wait_until_released(&kept_weak);
+
+        // Dropping a kept image while the renderer stays alive (for example on a subsequent
+        // frame) must also leave its texture alive until the earlier unretained command buffer
+        // finishes.
+        let live_command_buffer = renderer
+            .command_queue
+            .commandBufferWithUnretainedReferences()
+            .context("command buffer")?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let live_kept_weak = objc2::rc::autoreleasepool(|_| -> Result<_> {
+            let kept = test_effects::kept_image(SIZE);
+            encoder.encode(
+                &test_effects::keep(kept.clone()),
+                &frame,
+                &live_command_buffer,
+            )?;
+            let weak =
+                objc2::rc::Weak::from_retained(&encoder.effects.images[&Rc::as_ptr(&kept)].texture);
+            drop(kept);
+            let next_cb = renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")?;
+            encoder.encode(&test_effects::inversion(AREA, SIZE), &frame, &next_cb)?;
+            Ok(weak)
+        })?;
+        assert!(
+            live_kept_weak.load().is_some(),
+            "evicted kept target texture was released before its unretained command buffer ran"
+        );
+        live_command_buffer.commit();
+        live_command_buffer.waitUntilCompleted();
+        assert_eq!(
+            live_command_buffer.status(),
+            MTLCommandBufferStatus::Completed
+        );
+        wait_until_released(&live_kept_weak);
+
+        // An image drawn via `EffectTarget::Image` whose outer draw is clipped off-screen is still
+        // written by an offscreen render pass on the unretained command buffer.
+        let image_command_buffer = renderer
+            .command_queue
+            .commandBufferWithUnretainedReferences()
+            .context("command buffer")?;
+        let image_weak = objc2::rc::autoreleasepool(|_| -> Result<_> {
+            let mut encoder = EffectRenderer::new(&renderer.device);
+            let image = test_effects::green_image();
+            let offscreen = test_effects::image_over(image.clone(), [128., 128., 16., 16.], SIZE);
+            encoder.encode(&offscreen, &frame, &image_command_buffer)?;
+            let weak = objc2::rc::Weak::from_retained(
+                &encoder.effects.images[&Rc::as_ptr(&image)].texture,
+            );
+            drop(image);
+            drop(encoder);
+            Ok(weak)
+        })?;
+        assert!(
+            image_weak.load().is_some(),
+            "drawn EffectImage texture was released before its unretained command buffer ran"
+        );
+        image_command_buffer.commit();
+        image_command_buffer.waitUntilCompleted();
+        assert_eq!(
+            image_command_buffer.status(),
+            MTLCommandBufferStatus::Completed
+        );
+        wait_until_released(&image_weak);
+
+        // A frame draw clipped completely outside the frame must not open a render pass on
+        // `frame` without retaining it.
+        let clipped_command_buffer = renderer
+            .command_queue
+            .commandBufferWithUnretainedReferences()
+            .context("command buffer")?;
+        objc2::rc::autoreleasepool(|_| -> Result<()> {
+            let mut encoder = EffectRenderer::new(&renderer.device);
+            let local_frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+            let pixels = Rc::new(EffectImage {
+                texture: EffectTexture {
+                    size: [4, 4],
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+                contents: EffectContents::Pixels(vec![255; 4 * 4 * 4]),
+            });
+            let clipped = test_effects::image_over(pixels, [128., 128., 16., 16.], SIZE);
+            encoder.encode(&clipped, &local_frame, &clipped_command_buffer)?;
+            drop(encoder);
+            drop(local_frame);
+            Ok(())
+        })?;
+        clipped_command_buffer.commit();
+        clipped_command_buffer.waitUntilCompleted();
+        assert_eq!(
+            clipped_command_buffer.status(),
+            MTLCommandBufferStatus::Completed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failing_effect_does_not_encode_or_cache_images_before_validation_completes() -> Result<()> {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let command_buffer = || {
+            renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")
+        };
+
+        // 1. An `EffectImage` whose second step draws to `EffectTarget::Image` with a missing
+        // entry point must fail before allocating or encoding step 0.
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let broken_image = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Steps {
+                textures: vec![EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                }],
+                steps: vec![
+                    EffectStep::Compute {
+                        shader: FILL_TEXTURE,
+                        entry: "fill",
+                        bindings: vec![EffectBinding::Target],
+                        target: EffectTarget::Texture { index: 0, mip: 0 },
+                        workgroups: [8, 8],
+                    },
+                    EffectStep::Draw {
+                        shader: SAMPLE_TEXTURE,
+                        vertex: "vertex",
+                        fragment: "missing",
+                        bindings: vec![EffectBinding::Texture(0)],
+                        target: EffectTarget::Image,
+                        blend: EffectBlend::Replace,
+                        vertices: 0..4,
+                        area: None,
+                    },
+                ],
+            },
+        });
+        let effect = test_effects::image_over(broken_image, AREA, SIZE);
+        assert!(
+            encoder
+                .encode(&effect, &frame, &*command_buffer()?)
+                .is_err()
+        );
+        assert_eq!(
+            encoder.pooled().0,
+            0,
+            "broken image draw must not allocate temporary textures"
+        );
+        assert!(encoder.effects.images.is_empty());
+
+        // 2. An outer effect whose second step has a missing entry point must fail before running
+        // or caching step 0's `EffectContents::Steps` image.
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let image = test_effects::green_image();
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(AREA[0]), ScaledPixels(AREA[1])),
+            size: gpui::size(ScaledPixels(AREA[2]), ScaledPixels(AREA[3])),
+        };
+        let mut bad_second_step = test_effects::image_over(image.clone(), AREA, SIZE);
+        bad_second_step.steps.push(EffectStep::Draw {
+            shader: SAMPLE_TEXTURE,
+            vertex: "vertex",
+            fragment: "missing",
+            bindings: vec![EffectBinding::Image(image)],
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: Some(bounds),
+        });
+        assert!(
+            encoder
+                .encode(&bad_second_step, &frame, &*command_buffer()?)
+                .is_err()
+        );
+        assert!(
+            encoder.effects.images.is_empty(),
+            "step 0 image must not be encoded or cached when a later step fails to prepare"
+        );
+        assert_eq!(encoder.pooled().0, 0);
+
+        // 3. A nested `EffectImage` whose later step fails must not run or cache its earlier
+        // nested `EffectContents::Steps` dependency either.
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let inner = test_effects::green_image();
+        let outer_image = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [4, 4],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Steps {
+                textures: Vec::new(),
+                steps: vec![
+                    EffectStep::Draw {
+                        shader: SAMPLE_TEXTURE,
+                        vertex: "vertex",
+                        fragment: "fragment",
+                        bindings: vec![EffectBinding::Image(inner)],
+                        target: EffectTarget::Image,
+                        blend: EffectBlend::Replace,
+                        vertices: 0..4,
+                        area: None,
+                    },
+                    EffectStep::Draw {
+                        shader: SAMPLE_TEXTURE,
+                        vertex: "vertex",
+                        fragment: "missing",
+                        bindings: Vec::new(),
+                        target: EffectTarget::Image,
+                        blend: EffectBlend::Replace,
+                        vertices: 0..4,
+                        area: None,
+                    },
+                ],
+            },
+        });
+        assert!(
+            encoder
+                .encode(
+                    &test_effects::image_over(outer_image, AREA, SIZE),
+                    &frame,
+                    &*command_buffer()?,
+                )
+                .is_err()
+        );
+        assert!(encoder.effects.images.is_empty());
+
+        // 4. A draw step binding `EffectBinding::Target` must be rejected during validation for
+        // both frame and texture targets, before running earlier step images.
+        for (target, textures) in [
+            (EffectTarget::Frame, Vec::new()),
+            (
+                EffectTarget::Texture { index: 0, mip: 0 },
+                vec![EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                }],
+            ),
+        ] {
+            let mut encoder = EffectRenderer::new(&renderer.device);
+            let image = test_effects::green_image();
+            let mut draw_binds_target = test_effects::image_over(image, AREA, SIZE);
+            draw_binds_target.textures = textures;
+            draw_binds_target.steps.push(EffectStep::Draw {
+                shader: SAMPLE_TEXTURE,
+                vertex: "vertex",
+                fragment: "fragment",
+                bindings: vec![EffectBinding::Target],
+                target,
+                blend: EffectBlend::Replace,
+                vertices: 0..4,
+                area: Some(bounds),
+            });
+            let error = encoder
+                .encode(&draw_binds_target, &frame, &*command_buffer()?)
+                .expect_err("draw step binding EffectBinding::Target");
+            assert!(
+                format!("{error:#}").contains("compute step"),
+                "unexpected error: {error:#}"
+            );
+            assert!(
+                encoder.effects.images.is_empty(),
+                "step 0 image must not be encoded when a later draw binds EffectBinding::Target"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_offscreen_and_frame_draws_preserve_existing_pixels() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let plain = draw(&mut renderer, &mut background(), &frame, |_| Ok(()))?;
+
+        let offscreen_frame_draw =
+            test_effects::image_over(test_effects::green_image(), [128., 128., 16., 16.], SIZE);
+        let after_clipped_frame = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&offscreen_frame_draw, &frame, commands)
+        })?;
+        assert_eq!(after_clipped_frame, plain);
+
+        // An offscreen draw whose `area` is clipped outside its target must leave the target's
+        // pixels intact (not clear them).
+        let kept = test_effects::kept_image(SIZE);
+        let mut clipped_kept_draw = test_effects::keep(kept.clone());
+        if let Some(EffectStep::Draw { area, .. }) = clipped_kept_draw.steps.first_mut() {
+            *area = Some(Bounds {
+                origin: gpui::point(ScaledPixels(128.), ScaledPixels(128.)),
+                size: gpui::size(ScaledPixels(16.), ScaledPixels(16.)),
+            });
+        }
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&test_effects::keep(kept.clone()), &frame, commands)?;
+            encoder.encode(&clipped_kept_draw, &frame, commands)?;
+            encoder.encode(
+                &test_effects::image_over(kept, AREA, SIZE),
+                &frame,
+                commands,
+            )
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [255, 255, 0, 255]);
         Ok(())
     }
 }

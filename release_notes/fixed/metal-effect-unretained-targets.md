@@ -1,0 +1,1 @@
+gpui_renderer_metal: Keep kept and image effect targets alive until an unretained Metal command buffer finishes, skip empty render passes for clipped draws, and validate all effect steps and nested images before encoding any GPU work.
