@@ -2550,6 +2550,49 @@ fn dpi_change_and_focus_lost_update_ime_state() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_reentrant_paint_during_app_update_keeps_active_ime_composition() -> anyhow::Result<()> {
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+    use windows::Win32::UI::Input::Ime::GCS_COMPSTR;
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let field = DocumentInput::new("ab", 2..2, None);
+            inner
+                .state
+                .callbacks
+                .input_handler
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
+
+            inner.handle_ime_composition_inner(
+                LPARAM(GCS_COMPSTR.0 as isize),
+                |_| Some("你好".encode_utf16().collect()),
+                || (Vec::new(), 0),
+            );
+            assert!(inner.state.ime_composing.get());
+
+            // A re-entrant WM_PAINT while App is borrowed cannot query the input handler;
+            // it must leave the active IME composition intact instead of cancelling it.
+            cx.update(|_, _| {
+                // SAFETY: The test owns this live HWND on the calling thread.
+                unsafe { InvalidateRect(Some(hwnd), None, false) }
+                    .ok()
+                    .unwrap();
+                super::paint(hwnd).unwrap();
+                assert!(inner.state.ime_composing.get());
+            })
+            .unwrap();
+            assert!(inner.state.ime_composing.get());
+        },
+    )?;
+    Ok(())
+}
+
 /// Drags `global` over the window, then drops it there or leaves, depending on `drop`.
 /// Returns the effect that each step answered and the input events that the window got.
 fn drag_over_window(

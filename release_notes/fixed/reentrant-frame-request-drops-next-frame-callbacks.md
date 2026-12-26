@@ -1,1 +1,1 @@
-gpui: Defer re-entrant frame requests arriving while `App` is borrowed instead of failing updates and dropping queued `on_next_frame` callbacks.
+gpui: Defer re-entrant frame requests arriving while `App` is borrowed instead of failing updates and dropping queued `on_next_frame` callbacks, and keep Windows IME state intact during deferred paints.

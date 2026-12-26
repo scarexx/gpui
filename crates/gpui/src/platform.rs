@@ -3590,6 +3590,21 @@ impl PlatformInputHandler {
             .unwrap_or(true)
     }
 
+    /// Queries the focused input field, whether it accepts text input, and whether it currently
+    /// has marked (composing) text. Returns `None` if the app or window cannot be borrowed now
+    /// (for example during a re-entrant platform paint callback).
+    pub fn try_query_ime_state(&mut self) -> Option<(Option<crate::FocusId>, bool, bool)> {
+        let focus_id = self.focus_id;
+        self.cx
+            .update(|window, cx| {
+                let accepts = !window.binding_waits_after_shortcut(cx)
+                    && self.handler.accepts_text_input(window, cx);
+                let marked = self.handler.marked_text_range(window, cx).is_some();
+                (focus_id, accepts, marked)
+            })
+            .ok()
+    }
+
     /// Checks eligibility against the current focus, including before the next frame is drawn.
     ///
     /// Unlike the legacy acceptance query, this fails closed when the window cannot

@@ -4054,6 +4054,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_reentrant_paint_during_app_update_keeps_next_frame_callbacks_and_retries_on_vsync()
+    -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::{cell::Cell, rc::Rc};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let callback_ran = Rc::new(Cell::new(false));
+                let woken = handle.update(cx, {
+                    let callback_ran = callback_ran.clone();
+                    let vsync = vsync.clone();
+                    let worker = worker.clone();
+                    move |_, window, _| -> anyhow::Result<bool> {
+                        window.on_next_frame({
+                            let callback_ran = callback_ran.clone();
+                            move |window, _| {
+                                callback_ran.set(true);
+                                window.refresh();
+                            }
+                        });
+                        // The vsync worker consumes the pending request and invalidates the HWND
+                        // while App is still mutably borrowed; a nested Win32/COM message pump
+                        // then dispatches WM_PAINT synchronously before the outer update unwinds.
+                        anyhow::ensure!(
+                            request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                            "on_next_frame did not schedule a vsync invalidation"
+                        );
+                        let woken = worker.woken_by(|| paint(hwnd).unwrap());
+                        anyhow::ensure!(
+                            !is_invalidated(hwnd),
+                            "a re-entrant paint left the window invalid"
+                        );
+                        anyhow::ensure!(
+                            !callback_ran.get(),
+                            "a re-entrant paint ran callbacks while App was borrowed"
+                        );
+                        Ok(woken)
+                    }
+                })??;
+                anyhow::ensure!(woken, "a re-entrant paint did not wake vsync");
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "a deferred paint during App borrow was not retried on vsync"
+                );
+                paint(hwnd)?;
+                anyhow::ensure!(
+                    callback_ran.get(),
+                    "next-frame callback was dropped by the re-entrant paint"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn a_sent_message_does_not_delay_an_overdue_frame() -> anyhow::Result<()> {
         use crate::wrapper::SafeHwnd;
         use gpui::WindowBounds;

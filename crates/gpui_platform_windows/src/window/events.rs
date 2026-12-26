@@ -1095,15 +1095,18 @@ impl WindowsWindowInner {
     }
 
     fn update_ime_enabled(&self, handle: HWND) {
-        let (focus, ime_enabled, marked) = self
-            .with_input_handler(|input_handler| {
-                (
-                    input_handler.focus_id(),
-                    input_handler.query_accepts_text_input(),
-                    input_handler.marked_text_range().is_some(),
-                )
+        if self.state.callbacks.input_handler.is_running() {
+            return;
+        }
+        let Some((focus, ime_enabled, marked)) =
+            (match self.with_input_handler(|input_handler| input_handler.try_query_ime_state()) {
+                Some(Some(state)) => Some(state),
+                Some(None) => None,
+                None => Some((None, false, false)),
             })
-            .unwrap_or_default();
+        else {
+            return;
+        };
         let refocused = self.state.ime_focus.replace(focus) != focus;
         if refocused || !marked {
             self.cancel_ime_composition(handle);

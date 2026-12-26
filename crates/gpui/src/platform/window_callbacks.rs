@@ -13,6 +13,7 @@ use std::{cell::Cell, rc::Rc};
 pub struct CallbackSlot<T> {
     value: Cell<Option<T>>,
     generation: Cell<u64>,
+    running_depth: Cell<usize>,
 }
 
 impl<T> Default for CallbackSlot<T> {
@@ -20,6 +21,7 @@ impl<T> Default for CallbackSlot<T> {
         Self {
             value: Cell::new(None),
             generation: Cell::new(0),
+            running_depth: Cell::new(0),
         }
     }
 }
@@ -56,10 +58,17 @@ impl<T> CallbackSlot<T> {
         is_some
     }
 
+    /// Whether a callback taken from this slot via [`Self::with`] is currently running.
+    pub fn is_running(&self) -> bool {
+        self.running_depth.get() > 0
+    }
+
     /// Calls `run` with the callback, or returns `None` if the slot is empty.
     pub fn with<R>(&self, run: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let value = self.value.take()?;
+        self.running_depth.set(self.running_depth.get() + 1);
         let mut running = RunningCallback {
-            value: Some(self.value.take()?),
+            value: Some(value),
             generation: self.generation.get(),
             slot: self,
         };
@@ -90,6 +99,9 @@ struct RunningCallback<'a, T> {
 
 impl<T> Drop for RunningCallback<'_, T> {
     fn drop(&mut self) {
+        self.slot
+            .running_depth
+            .set(self.slot.running_depth.get() - 1);
         if self.slot.generation.get() == self.generation {
             self.slot.value.set(self.value.take());
         }
@@ -241,6 +253,32 @@ mod tests {
         assert_eq!(slot.with(|callback| *callback), Some("first"));
         assert!(panics(|slot| slot.set("second")));
         assert_eq!(slot.with(|callback| *callback), Some("second"));
+    }
+
+    #[test]
+    fn callback_slot_reports_running_during_with_and_recovers_after_panic() {
+        let slot = slot();
+        assert!(!slot.is_running());
+
+        slot.with(|_| {
+            assert!(slot.is_running());
+            slot.set("nested");
+            slot.with(|_| {
+                assert!(slot.is_running());
+            });
+            assert!(slot.is_running());
+        });
+        assert!(!slot.is_running());
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            slot.with(|_| {
+                assert!(slot.is_running());
+                panic!("in a callback");
+            });
+        }))
+        .is_err();
+        assert!(panicked);
+        assert!(!slot.is_running());
     }
 
     #[test]
