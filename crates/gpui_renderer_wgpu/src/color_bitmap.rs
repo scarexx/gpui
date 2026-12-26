@@ -23,8 +23,22 @@ use swash::{
     zeno::Placement,
 };
 
+use crate::svg_glyph::MAX_BITMAP_GLYPH_DIM;
+
 /// How many source pixels the filter reaches in each direction before it is stretched.
 const FILTER_REACH: f32 = 2.;
+
+/// Result of attempting to render a glyph's color bitmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorBitmapOutcome {
+    /// The glyph's PNG color bitmap was rendered into the destination image.
+    Drawn,
+    /// No PNG color bitmap applies (or COLRv0 outlines come first); callers may try swash.
+    Fallback,
+    /// A color bitmap exists or the requested size is invalid, and it is malformed or exceeds
+    /// size limits; callers must skip swash's color bitmap scaler so it does not overflow or OOM.
+    Refused,
+}
 
 /// The most source pixels in a row or column that swash blends into one pixel.
 const MAX_WEIGHTS: usize = 64;
@@ -57,8 +71,12 @@ impl ColorBitmaps {
         }
     }
 
-    /// Draws the color bitmap of a glyph into `image`. Returns `false` if the glyph has none that can
-    /// be decoded, or if it also has colored outlines, which come first.
+    /// Draws the color bitmap of a glyph into `image`.
+    ///
+    /// Returns [`ColorBitmapOutcome::Fallback`] if the glyph has no PNG color bitmap or also has
+    /// `COLR` v0 outlines (which come first), and [`ColorBitmapOutcome::Refused`] if a color bitmap
+    /// is malformed or would exceed bitmap size limits so callers do not hand the same bitmap to
+    /// swash's unbounded resizer.
     pub(crate) fn render_into(
         &mut self,
         font_data: &[u8],
@@ -66,45 +84,73 @@ impl ColorBitmaps {
         glyph_id: u16,
         pixels_per_em: f32,
         image: &mut Image,
-    ) -> bool {
+    ) -> ColorBitmapOutcome {
         image.clear();
+        if !pixels_per_em.is_finite() || pixels_per_em <= 0. {
+            return ColorBitmapOutcome::Refused;
+        }
         let glyph_id = GlyphId::from(glyph_id);
         let Ok(font) = FontRef::from_index(font_data, face_index) else {
-            return false;
+            return ColorBitmapOutcome::Fallback;
         };
         let outlines = font.color_glyphs();
-        if pixels_per_em <= 0.
-            || outlines
-                .get_with_format(glyph_id, ColorGlyphFormat::ColrV0)
-                .is_some()
+        if outlines
+            .get_with_format(glyph_id, ColorGlyphFormat::ColrV0)
+            .is_some()
         {
-            return false;
+            return ColorBitmapOutcome::Fallback;
         }
         let Some(glyph) = nearest_bitmap(&font, glyph_id, pixels_per_em) else {
-            return false;
+            return ColorBitmapOutcome::Fallback;
         };
-        let BitmapData::Png(png) = glyph.data else {
-            return false;
+        let png = match glyph.data {
+            BitmapData::Png(png) => png,
+            BitmapData::Bgra(_) => {
+                // Validate raw BGRA bitmaps before letting swash allocate and scale them.
+                let Some(scale) = checked_scale(pixels_per_em, glyph.ppem_y) else {
+                    return ColorBitmapOutcome::Refused;
+                };
+                return if scaled_dimensions_fit(glyph.width, glyph.height, scale) {
+                    ColorBitmapOutcome::Fallback
+                } else {
+                    ColorBitmapOutcome::Refused
+                };
+            }
+            BitmapData::Mask(_) => return ColorBitmapOutcome::Fallback,
         };
-        // Only a broken font has bitmaps for no pixels per em.
-        if glyph.ppem_y <= 0. {
-            return false;
-        }
-        let scale = pixels_per_em / glyph.ppem_y;
-        let Some([width, height]) = self.decode(png) else {
-            return false;
+        // Only a broken font has bitmaps for no pixels per em, or a non-finite scale.
+        let Some(scale) = checked_scale(pixels_per_em, glyph.ppem_y) else {
+            return ColorBitmapOutcome::Refused;
+        };
+        let Some([width, height]) = self.decode(png, scale) else {
+            return ColorBitmapOutcome::Refused;
         };
         let top = match glyph.placement_origin {
             Origin::TopLeft => glyph.inner_bearing_y,
-            Origin::BottomLeft => bottom(&font, &glyph) + height as f32,
+            Origin::BottomLeft => {
+                let Some(bottom_y) = bottom(&font, &glyph) else {
+                    return ColorBitmapOutcome::Refused;
+                };
+                bottom_y + height as f32
+            }
+        };
+        let new_width = (width as f32 * scale) as u32;
+        let new_height = (height as f32 * scale) as u32;
+        let Some((left, top)) = checked_placement_origin(
+            glyph.inner_bearing_x * scale,
+            top * scale,
+            new_width,
+            new_height,
+        ) else {
+            return ColorBitmapOutcome::Refused;
         };
         image.source = Source::ColorBitmap(StrikeWith::BestFit);
         image.content = Content::Color;
         image.placement = Placement {
-            left: (glyph.inner_bearing_x * scale) as i32,
-            top: (top * scale) as i32,
-            width: (width as f32 * scale) as u32,
-            height: (height as f32 * scale) as u32,
+            left,
+            top,
+            width: new_width,
+            height: new_height,
         };
         if scale != 1. {
             self.resize([width, height], image);
@@ -114,11 +160,12 @@ impl ColorBitmaps {
             let color = |&index: &u8| self.palette[usize::from(index)];
             image.data.extend(self.bitmap.iter().flat_map(color));
         }
-        true
+        ColorBitmapOutcome::Drawn
     }
 
-    /// Decodes a picture into `bitmap` and returns its size.
-    fn decode(&mut self, png: &[u8]) -> Option<[usize; 2]> {
+    /// Decodes a picture into `bitmap` and returns its size, rejecting pictures whose decoded or
+    /// scaled dimensions exceed [`MAX_BITMAP_GLYPH_DIM`].
+    fn decode(&mut self, png: &[u8], scale: f32) -> Option<[usize; 2]> {
         let mut options = DecodeOptions::default();
         // Swash doesn't check them either.
         options.set_ignore_checksums(true);
@@ -127,8 +174,12 @@ impl ColorBitmaps {
             decoder.set_transformations(Transformations::ALPHA | Transformations::STRIP_16);
         }
         let mut reader = decoder.read_info().ok()?;
-        let (width, height) = reader.info().size();
-        let [width, height] = [width as usize, height as usize];
+        let (width_u32, height_u32) = reader.info().size();
+        if width_u32 == 0 || height_u32 == 0 || !scaled_dimensions_fit(width_u32, height_u32, scale)
+        {
+            return None;
+        }
+        let [width, height] = [width_u32 as usize, height_u32 as usize];
         // A broken picture can claim any size.
         let is_allowed = |pixels: &usize| *pixels <= Limits::default().bytes / 4;
         width.checked_mul(height).filter(is_allowed)?;
@@ -217,8 +268,57 @@ fn nearest_bitmap<'a>(
     nearest
 }
 
+/// Computes a finite positive scale factor from `pixels_per_em` and a strike's `ppem_y`.
+fn checked_scale(pixels_per_em: f32, ppem_y: f32) -> Option<f32> {
+    if !pixels_per_em.is_finite() || pixels_per_em <= 0. || !ppem_y.is_finite() || ppem_y <= 0. {
+        return None;
+    }
+    let scale = pixels_per_em / ppem_y;
+    (scale.is_finite() && scale > 0.).then_some(scale)
+}
+
+/// Returns whether a bitmap of `width` by `height` and its scaled size fit within
+/// [`MAX_BITMAP_GLYPH_DIM`] on each axis (bounding filter tables, intermediate buffers, and output
+/// pixels).
+fn scaled_dimensions_fit(width: u32, height: u32, scale: f32) -> bool {
+    if width > MAX_BITMAP_GLYPH_DIM || height > MAX_BITMAP_GLYPH_DIM {
+        return false;
+    }
+    let scaled_width = width as f32 * scale;
+    let scaled_height = height as f32 * scale;
+    let max_dim = (MAX_BITMAP_GLYPH_DIM + 1) as f32;
+    scaled_width.is_finite()
+        && scaled_height.is_finite()
+        && scaled_width >= 0.
+        && scaled_height >= 0.
+        && scaled_width < max_dim
+        && scaled_height < max_dim
+}
+
+/// Converts scaled placement coordinates to `i32` only when they are finite, fit in `i32` without
+/// saturating, `-top` does not overflow, and `origin + size` stays in `i32` range.
+fn checked_placement_origin(left: f32, top: f32, width: u32, height: u32) -> Option<(i32, i32)> {
+    if !left.is_finite()
+        || !top.is_finite()
+        || left <= i32::MIN as f32
+        || left >= i32::MAX as f32
+        || top <= i32::MIN as f32
+        || top >= i32::MAX as f32
+    {
+        return None;
+    }
+    let left = left as i32;
+    let top = top as i32;
+    let neg_top = top.checked_neg()?;
+    let width = i32::try_from(width).ok()?;
+    let height = i32::try_from(height).ok()?;
+    left.checked_add(width)?;
+    neg_top.checked_add(height)?;
+    Some((left, top))
+}
+
 /// How far the lower edge of a bitmap lies above the baseline.
-fn bottom(font: &FontRef<'_>, glyph: &BitmapGlyph<'_>) -> f32 {
+fn bottom(font: &FontRef<'_>, glyph: &BitmapGlyph<'_>) -> Option<f32> {
     // Swash knows that the font of Apple doesn't tell it.
     let mut families = font.localized_strings(StringId::FAMILY_NAME);
     if glyph.inner_bearing_y == 0.
@@ -227,9 +327,12 @@ fn bottom(font: &FontRef<'_>, glyph: &BitmapGlyph<'_>) -> f32 {
             .is_some_and(|family| family.chars().eq("Apple Color Emoji".chars()))
     {
         let units_per_em = font.head().map_or(800, |head| head.units_per_em());
-        (-100. * (glyph.ppem_y / f32::from(units_per_em))).round()
+        if units_per_em == 0 {
+            return None;
+        }
+        Some((-100. * (glyph.ppem_y / f32::from(units_per_em))).round())
     } else {
-        glyph.inner_bearing_y
+        Some(glyph.inner_bearing_y)
     }
 }
 
@@ -402,7 +505,9 @@ fn mitchell(distance: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::CosmicTextSystem;
-    use gpui::{GlyphId as TextGlyphId, PlatformTextSystem, RenderGlyphParams, font, px};
+    use gpui::{
+        GlyphId as TextGlyphId, IsZero as _, PlatformTextSystem, RenderGlyphParams, font, px,
+    };
     use swash::{
         FontRef, GlyphId,
         scale::{Render, ScaleContext},
@@ -457,7 +562,8 @@ mod tests {
                 let glyph_id = font.charmap().map(character);
                 let expected = swash_image(&mut context, font, glyph_id, size);
                 let mut image = Image::new();
-                let is_drawn = bitmaps.render_into(data, 0, glyph_id, size, &mut image);
+                let is_drawn = bitmaps.render_into(data, 0, glyph_id, size, &mut image)
+                    == ColorBitmapOutcome::Drawn;
                 assert_eq!(is_drawn, expected.is_some(), "{character:?} at {size}");
                 let Some(expected) = expected else { continue };
                 assert_eq!(bounds(&image), bounds(&expected), "{character:?} at {size}");
@@ -475,7 +581,10 @@ mod tests {
             let [expected, image] = ['G', 'H'].map(|character| {
                 let mut image = Image::new();
                 let glyph_id = charmap.map(character);
-                assert!(bitmaps.render_into(FONT, 0, glyph_id, size, &mut image));
+                assert_eq!(
+                    bitmaps.render_into(FONT, 0, glyph_id, size, &mut image),
+                    ColorBitmapOutcome::Drawn
+                );
                 image
             });
             assert_eq!(bounds(&image), bounds(&expected), "at {size}");
@@ -499,7 +608,10 @@ mod tests {
     #[test]
     fn colored_outlines_come_before_a_bitmap() {
         let glyph_id = FontRef::from_index(FONT, 0).unwrap().charmap().map('F');
-        assert!(!ColorBitmaps::new().render_into(FONT, 0, glyph_id, 32., &mut Image::new()));
+        assert_eq!(
+            ColorBitmaps::new().render_into(FONT, 0, glyph_id, 32., &mut Image::new()),
+            ColorBitmapOutcome::Fallback
+        );
     }
 
     #[test]
@@ -508,8 +620,8 @@ mod tests {
         let mut bitmaps = ColorBitmaps::new();
         let mut draw = |font: &[u8]| {
             let mut image = Image::new();
-            let is_drawn = bitmaps.render_into(font, 0, glyph_id, 40., &mut image);
-            is_drawn.then_some(image.data)
+            let outcome = bitmaps.render_into(font, 0, glyph_id, 40., &mut image);
+            (outcome == ColorBitmapOutcome::Drawn).then_some(image.data)
         };
         let whole = draw(FONT);
         assert!(whole.is_some());
@@ -566,5 +678,147 @@ mod tests {
             let expected = expected.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]);
             assert!(pixels.into_iter().eq(expected), "at {size}");
         }
+    }
+
+    #[test]
+    fn invalid_and_oversized_color_bitmaps_are_refused_without_swash_fallback() {
+        let charmap = FontRef::from_index(FONT, 0).unwrap().charmap();
+        let glyph_a = charmap.map('A');
+        let glyph_c = charmap.map('C');
+        let mut bitmaps = ColorBitmaps::new();
+
+        // Non-finite, non-positive, and oversized pixel sizes are refused immediately without
+        // looping or allocating in `Filter::fit` / `resize`.
+        for size in [
+            0.,
+            -16.,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            (MAX_BITMAP_GLYPH_DIM + 1) as f32,
+        ] {
+            let mut image = Image::new();
+            assert_eq!(
+                bitmaps.render_into(FONT, 0, glyph_a, size, &mut image),
+                ColorBitmapOutcome::Refused,
+                "size {size}"
+            );
+            assert!(image.data.is_empty(), "size {size}");
+        }
+
+        // A strike claiming `ppem_y = 1` at a normal 40px font size scales a 109x109 PNG to
+        // 4360x4360 (> MAX_BITMAP_GLYPH_DIM) and must be refused both directly and through
+        // `CosmicTextSystem` (which must not fall through to swash's unbounded bitmap scaler).
+        let mut tiny_ppem = FONT.to_vec();
+        let strike_header = [0, 109, 0, 72];
+        for index in (0..FONT.len()).filter(|&index| FONT[index..].starts_with(&strike_header)) {
+            tiny_ppem[index..index + 2].copy_from_slice(&[0, 1]);
+        }
+        let mut image = Image::new();
+        assert_eq!(
+            bitmaps.render_into(&tiny_ppem, 0, glyph_c, 40., &mut image),
+            ColorBitmapOutcome::Refused
+        );
+        assert!(image.data.is_empty());
+
+        let system = CosmicTextSystem::new_without_system_fonts("GpuiTestBitmap");
+        system.add_fonts(vec![tiny_ppem.into()]).unwrap();
+        let tiny_params = RenderGlyphParams {
+            font_id: system.font_id(&font("GpuiTestBitmap")).unwrap(),
+            glyph_id: TextGlyphId(glyph_c.into()),
+            font_size: px(40.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        assert!(system.glyph_raster_bounds(&tiny_params).unwrap().is_zero());
+
+        // A broken IHDR claiming 2^20 x 2^20 pixels must be refused instead of falling back to
+        // swash's `ColorBitmap` path (which previously panicked with multiplication overflow).
+        let huge_ihdr = [0, 16, 0, 0, 0, 16, 0, 0];
+        let mut bad_ihdr = FONT.to_vec();
+        for index in (0..FONT.len()).filter(|&index| FONT[index..].starts_with(b"IHDR")) {
+            bad_ihdr[index + 4..][..huge_ihdr.len()].copy_from_slice(&huge_ihdr);
+        }
+        let system = CosmicTextSystem::new_without_system_fonts("GpuiTestBitmap");
+        system.add_fonts(vec![bad_ihdr.into()]).unwrap();
+        let bad_ihdr_params = RenderGlyphParams {
+            font_id: system.font_id(&font("GpuiTestBitmap")).unwrap(),
+            glyph_id: TextGlyphId(glyph_c.into()),
+            font_size: px(40.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        assert!(
+            system
+                .glyph_raster_bounds(&bad_ihdr_params)
+                .unwrap()
+                .is_zero()
+        );
+
+        // An Apple Color Emoji font with `units_per_em = 0` must be refused instead of dividing by
+        // zero and producing `top = i32::MIN`.
+        let mut apple_zero_upem = APPLE_FONT.to_vec();
+        let head = skrifa::FontRef::from_index(APPLE_FONT, 0)
+            .unwrap()
+            .table_directory
+            .table_records()
+            .iter()
+            .find(|r| r.tag == skrifa::Tag::new(b"head"))
+            .unwrap();
+        let head_off = head.offset.get() as usize;
+        apple_zero_upem[head_off + 18..head_off + 20].copy_from_slice(&0u16.to_be_bytes());
+        let apple_glyph = FontRef::from_index(&apple_zero_upem, 0)
+            .unwrap()
+            .charmap()
+            .map('A');
+        assert_eq!(
+            bitmaps.render_into(&apple_zero_upem, 0, apple_glyph, 32., &mut image),
+            ColorBitmapOutcome::Refused
+        );
+        assert!(image.data.is_empty());
+
+        let apple_system = CosmicTextSystem::new_without_system_fonts("Apple Color Emoji");
+        apple_system
+            .add_fonts(vec![apple_zero_upem.into()])
+            .unwrap();
+        let apple_params = RenderGlyphParams {
+            font_id: apple_system.font_id(&font("Apple Color Emoji")).unwrap(),
+            glyph_id: TextGlyphId(apple_glyph.into()),
+            font_size: px(32.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        assert!(
+            apple_system
+                .glyph_raster_bounds(&apple_params)
+                .unwrap()
+                .is_zero()
+        );
+
+        // Helper boundary checks: exact limit fits; one pixel over or invalid origin is rejected.
+        assert!(scaled_dimensions_fit(MAX_BITMAP_GLYPH_DIM, 1, 1.));
+        assert!(!scaled_dimensions_fit(MAX_BITMAP_GLYPH_DIM + 1, 1, 1.));
+        assert!(!scaled_dimensions_fit(1, MAX_BITMAP_GLYPH_DIM + 1, 1.));
+        assert!(scaled_dimensions_fit(100, 100, 40.96));
+        assert!(!scaled_dimensions_fit(100, 100, 40.97));
+        assert!(!scaled_dimensions_fit(100, 100, f32::INFINITY));
+        assert!(checked_scale(32., 32.).is_some());
+        assert!(checked_scale(32., 0.).is_none());
+        assert!(checked_scale(32., f32::NAN).is_none());
+        assert!(checked_scale(f32::MAX, f32::MIN_POSITIVE).is_none());
+        assert!(checked_placement_origin(0., i32::MIN as f32, 1, 1).is_none());
+        assert!(checked_placement_origin(i32::MAX as f32, 0., 1, 1).is_none());
+        assert!(checked_placement_origin(f32::NAN, 0., 1, 1).is_none());
+        assert!(checked_placement_origin(i32::MAX as f32 - 200., 0., 1024, 1).is_none());
     }
 }

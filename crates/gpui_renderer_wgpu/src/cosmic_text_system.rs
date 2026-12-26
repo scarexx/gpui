@@ -54,7 +54,7 @@ use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    color_bitmap::ColorBitmaps,
+    color_bitmap::{ColorBitmapOutcome, ColorBitmaps},
     hinted_outlines::{HintedOutlines, OutlineKey},
     paint_graph, svg_glyph,
 };
@@ -132,6 +132,9 @@ impl Rasterizer {
     fn raster_size(&mut self, params: &RenderGlyphParams) -> Pixels {
         let raster_font = &mut self.fonts[params.font_id.0];
         let pixel_size = f32::from(params.font_size) * params.scale_factor;
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return params.font_size;
+        }
         raster_font
             .hinted_sizes
             .whole_size(&raster_font.font, &raster_font.coords, pixel_size)
@@ -140,6 +143,11 @@ impl Rasterizer {
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let glyph_id: u16 = params.glyph_id.0.try_into()?;
+        let pixel_size = f32::from(params.font_size) * params.scale_factor;
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            self.pending_glyph = PendingGlyph::None;
+            return Ok(Bounds::default());
+        }
         let subpixel_offset = subpixel_offset(params);
 
         if !params.is_emoji {
@@ -150,12 +158,11 @@ impl Rasterizer {
                 let mut scaler = self
                     .scale_context
                     .builder(raster_font.font.as_swash())
-                    .size(f32::from(params.font_size) * params.scale_factor)
+                    .size(pixel_size)
                     .hint(true)
                     .normalized_coords(&raster_font.coords)
                     .build();
 
-                let pixel_size = f32::from(params.font_size) * params.scale_factor;
                 let bitmap_width = scaler
                     .has_bitmaps()
                     .then(|| bitmap_width(&raster_font.font, glyph_id, pixel_size))
@@ -320,7 +327,10 @@ impl Rasterizer {
     ) -> Result<bool> {
         let raster_font = &self.fonts[params.font_id.0];
         let font_ref = raster_font.font.as_swash();
-        let pixel_size = f32::from(params.font_size);
+        let pixel_size = f32::from(params.font_size) * params.scale_factor;
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return Ok(false);
+        }
 
         // Emoji lie on whole pixels, so there is no subpixel offset.
         let image = paint_graph::render(
@@ -328,7 +338,7 @@ impl Rasterizer {
             raster_font.font.as_peniko().index,
             &raster_font.coords,
             glyph_id,
-            pixel_size * params.scale_factor,
+            pixel_size,
         );
         // A glyph that can't be drawn gets its plain outline below.
         if let Some(Some(image)) = image.log_err() {
@@ -339,35 +349,39 @@ impl Rasterizer {
             raster_font.font.data(),
             raster_font.font.as_peniko().index,
             glyph_id,
-            pixel_size * params.scale_factor,
+            pixel_size,
         ) {
             self.scratch_image = image;
             return Ok(true);
         }
         // Swash would draw the same bitmap below, but takes much longer to decode and scale it.
-        if self.color_bitmaps.render_into(
+        // When a color bitmap is broken or exceeds size limits, skip swash's unbounded bitmap
+        // scaler and fall back to outlines instead of overflowing or OOMing.
+        let sources: &[Source] = match self.color_bitmaps.render_into(
             raster_font.font.data(),
             raster_font.font.as_peniko().index,
             glyph_id,
-            pixel_size * params.scale_factor,
+            pixel_size,
             &mut self.scratch_image,
         ) {
-            return Ok(true);
-        }
+            ColorBitmapOutcome::Drawn => return Ok(true),
+            ColorBitmapOutcome::Fallback => &[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::Outline,
+            ],
+            ColorBitmapOutcome::Refused => &[Source::ColorOutline(0), Source::Outline],
+        };
 
         let mut scaler = self
             .scale_context
             .builder(font_ref)
-            .size(pixel_size * params.scale_factor)
+            .size(pixel_size)
             .hint(true)
             .normalized_coords(&raster_font.coords)
             .build();
 
-        let mut renderer = Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-        ]);
+        let mut renderer = Render::new(sources);
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
             renderer
@@ -424,9 +438,21 @@ fn subpixel_offset(params: &RenderGlyphParams) -> Vector {
 
 #[inline]
 fn placement_to_bounds(placement: Placement) -> Bounds<DevicePixels> {
+    let Some(top) = placement.top.checked_neg() else {
+        return Bounds::default();
+    };
+    let (Some(width), Some(height)) = (
+        i32::try_from(placement.width).ok(),
+        i32::try_from(placement.height).ok(),
+    ) else {
+        return Bounds::default();
+    };
+    if placement.left.checked_add(width).is_none() || top.checked_add(height).is_none() {
+        return Bounds::default();
+    }
     Bounds {
-        origin: point(placement.left.into(), (-placement.top).into()),
-        size: size(placement.width.into(), placement.height.into()),
+        origin: point(placement.left.into(), top.into()),
+        size: size(width.into(), height.into()),
     }
 }
 
@@ -7646,6 +7672,85 @@ mod tests {
                 .is_none()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn non_positive_or_non_finite_sizes_and_overflowing_placements_are_empty() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'A').context("no 'A'")?;
+
+        for is_emoji in [false, true] {
+            for (font_size, scale_factor) in [
+                (0.0, 1.0),
+                (-10.0, 1.0),
+                (f32::NAN, 1.0),
+                (f32::INFINITY, 1.0),
+                (f32::NEG_INFINITY, 1.0),
+                (16.0, 0.0),
+                (16.0, -2.0),
+                (16.0, f32::NAN),
+                (16.0, f32::INFINITY),
+            ] {
+                let params = RenderGlyphParams {
+                    font_id,
+                    glyph_id,
+                    font_size: gpui::px(font_size),
+                    subpixel_variant: Default::default(),
+                    scale_factor,
+                    is_emoji,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                };
+                let raster_size = system.glyph_raster_size(&params);
+                assert_eq!(f32::from(raster_size).to_bits(), font_size.to_bits());
+                let bounds = system.glyph_raster_bounds(&params)?;
+                assert!(
+                    bounds.is_zero(),
+                    "expected empty bounds for is_emoji={is_emoji}, font_size={font_size}, scale_factor={scale_factor}, got {bounds:?}"
+                );
+            }
+        }
+
+        // `placement_to_bounds` must not panic on `-i32::MIN` or wrap oversized `u32` dimensions.
+        for placement in [
+            Placement {
+                left: 0,
+                top: i32::MIN,
+                width: 1,
+                height: 1,
+            },
+            Placement {
+                left: 0,
+                top: 0,
+                width: u32::MAX,
+                height: 1,
+            },
+            Placement {
+                left: 0,
+                top: 0,
+                width: 1,
+                height: u32::MAX,
+            },
+            Placement {
+                left: i32::MAX,
+                top: 0,
+                width: 1,
+                height: 1,
+            },
+            Placement {
+                left: 0,
+                top: -i32::MAX,
+                width: 1,
+                height: 1,
+            },
+        ] {
+            assert!(
+                placement_to_bounds(placement).is_zero(),
+                "expected empty bounds for {placement:?}"
+            );
+        }
         Ok(())
     }
 }

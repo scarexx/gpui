@@ -51,6 +51,9 @@ pub(crate) fn render(
     glyph_id: u16,
     pixels_per_em: f32,
 ) -> Result<Option<Image>> {
+    if !pixels_per_em.is_finite() || pixels_per_em <= 0. {
+        return Ok(None);
+    }
     let font = FontRef::from_index(font_data, face_index)?;
     let Some(glyph) = font
         .color_glyphs()
@@ -71,7 +74,13 @@ pub(crate) fn render(
     let palettes = font.color_palettes();
     let palette = palettes.get(0);
     let units_per_em = font.metrics(Size::unscaled(), location).units_per_em;
+    if units_per_em == 0 {
+        return Ok(None);
+    }
     let scale = pixels_per_em / f32::from(units_per_em);
+    if !scale.is_finite() || scale <= 0. {
+        return Ok(None);
+    }
     // Fonts measure up from the baseline, images measure down.
     let to_pixels = Transform::from_scale(scale, -scale);
     let mut painter = Painter {
@@ -101,8 +110,31 @@ pub(crate) fn render(
         return Ok(Some(Image::new()));
     };
     let bounds = bounds.round_out().context("color glyph is too large")?;
+    let top = bounds
+        .y()
+        .checked_neg()
+        .context("color glyph is too large")?;
+    let width_i32 = i32::try_from(bounds.width())
+        .ok()
+        .context("color glyph is too large")?;
+    let height_i32 = i32::try_from(bounds.height())
+        .ok()
+        .context("color glyph is too large")?;
+    bounds
+        .x()
+        .checked_add(width_i32)
+        .context("color glyph is too large")?;
+    bounds
+        .y()
+        .checked_add(height_i32)
+        .context("color glyph is too large")?;
     let pixels = u64::from(bounds.width()) * u64::from(bounds.height());
-    ensure!(pixels <= MAX_LAYER_PIXELS, "color glyph is too large");
+    ensure!(
+        bounds.width() <= crate::svg_glyph::MAX_BITMAP_GLYPH_DIM
+            && bounds.height() <= crate::svg_glyph::MAX_BITMAP_GLYPH_DIM
+            && pixels <= MAX_LAYER_PIXELS,
+        "color glyph is too large"
+    );
     painter.max_layers = MAX_LAYER_PIXELS / pixels - 1;
     painter.image = Pixmap::new(bounds.width(), bounds.height());
     painter.transforms = vec![to_pixels.post_translate(-(bounds.x() as f32), -(bounds.y() as f32))];
@@ -114,7 +146,7 @@ pub(crate) fn render(
         content: Content::Color,
         placement: Placement {
             left: bounds.x(),
-            top: -bounds.y(),
+            top,
             width: bounds.width(),
             height: bounds.height(),
         },
@@ -164,7 +196,11 @@ impl Painter<'_> {
     }
 
     fn spend(&mut self, work: u64) -> Option<()> {
-        self.work_left = self.work_left?.checked_sub(work);
+        self.spend_checked(Some(work))
+    }
+
+    fn spend_checked(&mut self, work: Option<u64>) -> Option<()> {
+        self.work_left = work.and_then(|work| self.work_left?.checked_sub(work));
         self.work_left.map(|_| ())
     }
 
@@ -178,7 +214,7 @@ impl Painter<'_> {
             .draw(settings, &mut pen)
             .log_err()?;
         let outline = pen.0.finish()?.transform(self.transform())?;
-        self.spend(WORK_PER_SEGMENT * outline.len() as u64)?;
+        self.spend_checked(WORK_PER_SEGMENT.checked_mul(outline.len() as u64))?;
         let bounds = outline.bounds();
         self.bounds = self.bounds.map_or(Some(bounds), |all| all.join(&bounds));
         Some(outline)
@@ -292,8 +328,8 @@ impl Painter<'_> {
             return None;
         }
         let area = visible.round_out()?;
-        let pixels = u64::from(area.width()) * u64::from(area.height());
-        self.spend(pixels * work_per_pixel as u64)?;
+        let pixels = u64::from(area.width()).checked_mul(u64::from(area.height()))?;
+        self.spend_checked(pixels.checked_mul(work_per_pixel as u64))?;
 
         // How many more segments cross a row than the one above it, as if all points were joined.
         let mut changes = vec![0i32; visible.height() as usize + 2];
@@ -306,15 +342,23 @@ impl Painter<'_> {
             changes[from.min(to)] += 1;
             changes[from.max(to) + 1] -= 1;
         }
-        let (mut in_row, mut most_in_row, mut crossings) = (0, 0, 0);
+        let (mut in_row, mut most_in_row, mut crossings) = (0i32, 0i32, 0i64);
         for change in changes {
             in_row += change;
             most_in_row = most_in_row.max(in_row);
             crossings += i64::from(in_row);
         }
-        self.spend(WORK_PER_CROSSING * crossings as u64)?;
+        self.spend_checked(
+            u64::try_from(crossings)
+                .ok()
+                .and_then(|crossings| WORK_PER_CROSSING.checked_mul(crossings)),
+        )?;
         // tiny-skia keeps the segments of a row sorted, and each may have to pass all others.
-        self.spend(path.len() as u64 * most_in_row as u64)
+        self.spend_checked(
+            u64::try_from(most_in_row)
+                .ok()
+                .and_then(|most_in_row| (path.len() as u64).checked_mul(most_in_row)),
+        )
     }
 
     fn fill_path(&mut self, path: &Path, shader: Shader<'_>, blend_mode: BlendMode) -> Option<()> {
@@ -610,5 +654,37 @@ mod tests {
             let error = render_character(character, pixels_per_em).err().unwrap();
             assert_eq!(error.to_string(), format!("color glyph is {expected}"));
         }
+    }
+
+    #[test]
+    fn invalid_sizes_and_zero_units_per_em_are_not_drawn() {
+        let charmap = FontRef::new(FONT).unwrap().charmap();
+        let glyph_id = u16::try_from(charmap.map('L').unwrap().to_u32()).unwrap();
+        for size in [0., -10., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                render(FONT, 0, &[], glyph_id, size).unwrap().is_none(),
+                "expected None for pixels_per_em={size}"
+            );
+        }
+
+        let mut zero_upem = FONT.to_vec();
+        let head = FontRef::new(FONT)
+            .unwrap()
+            .table_directory
+            .table_records()
+            .iter()
+            .find(|r| r.tag == skrifa::Tag::new(b"head"))
+            .unwrap();
+        let head_off = head.offset.get() as usize;
+        zero_upem[head_off + 18..head_off + 20].copy_from_slice(&0u16.to_be_bytes());
+        assert!(render(&zero_upem, 0, &[], glyph_id, 10.).unwrap().is_none());
+    }
+
+    #[test]
+    fn single_axis_over_max_bitmap_dim_is_refused() {
+        // 'L' is 4x3 pixels at 10 ppem (400x300 font units), so at 10_250 ppem it is 4100x3075:
+        // fewer than `MAX_LAYER_PIXELS` (12.6M <= 16.7M) yet wider than `MAX_BITMAP_GLYPH_DIM`.
+        let error = render_character('L', 10_250.).err().unwrap();
+        assert_eq!(error.to_string(), "color glyph is too large");
     }
 }
