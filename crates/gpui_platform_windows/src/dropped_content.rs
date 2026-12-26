@@ -33,6 +33,9 @@ use crate::{
 
 const MAX_FORMATS: usize = 256;
 
+/// The most bytes of all files that are copied while the window waits.
+const MAX_BYTES_DURING_DROP: u64 = 1 << 30;
+
 /// What a drag offers besides files on disk.
 pub(crate) enum Dropped {
     Content(DroppedContent),
@@ -122,17 +125,29 @@ impl OfferedFiles {
         executor: &BackgroundExecutor,
     ) -> Received {
         let Some((data, operation)) = AsyncOperation::start(data) else {
-            return Received::Now(self.copy(data, position));
+            return Received::Now(self.copy_during_drop(data, position));
         };
         let copied = executor.spawn(async move {
             let data = ComApartment::new(COINIT_MULTITHREADED)
-                .and_then(|apartment| Ok((data.resolve()?, apartment)));
+                .and_then(|apartment| Ok((apartment, data.resolve()?)));
             match data.log_err() {
-                Some((data, _apartment)) => self.copy(&data, position),
+                // The apartment is dropped last, after the data object is released.
+                Some((_apartment, data)) => self.copy(&data, position),
                 None => vec![FileDropEvent::Exited],
             }
         });
         Received::Later(copied, operation)
+    }
+
+    fn copy_during_drop(self, data: &IDataObject, position: Point<Pixels>) -> Vec<FileDropEvent> {
+        let sizes = self.sizes.iter().flatten();
+        let size = sizes.fold(0_u64, |sum, size| sum.saturating_add(*size));
+        if size > MAX_BYTES_DURING_DROP {
+            log::error!("the dropped files have {size} bytes, too many to wait for");
+            return vec![FileDropEvent::Exited];
+        }
+        self.files.limit_bytes(MAX_BYTES_DURING_DROP);
+        self.copy(data, position)
     }
 
     fn copy(self, data: &IDataObject, position: Point<Pixels>) -> Vec<FileDropEvent> {

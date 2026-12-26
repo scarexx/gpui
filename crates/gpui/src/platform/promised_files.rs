@@ -108,6 +108,11 @@ impl PromisedFiles {
         })
     }
 
+    /// Lowers the number of bytes that GPUI writes for this drop.
+    pub fn limit_bytes(&self, most: u64) {
+        self.bytes_left.set(self.bytes_left.get().min(most));
+    }
+
     /// The folder that the source or [`PromisedFiles::create_file`] writes to.
     pub fn folder(&self) -> &Path {
         &self.folder
@@ -459,7 +464,8 @@ mod tests {
     fn a_source_that_never_ends_does_not_fill_the_disk() {
         let parent = Parent::new();
         let files = parent.promise(&["a.txt", "b.txt"]);
-        files.bytes_left.set(100_000);
+        files.limit_bytes(100_000);
+        files.limit_bytes(200_000);
         files.create_folder().unwrap();
         write(&files, 0, &[7; 60_000]);
         // The limit is for the whole drop.

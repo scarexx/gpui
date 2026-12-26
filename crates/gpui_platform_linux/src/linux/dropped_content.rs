@@ -144,9 +144,13 @@ const SAVE_QUIET_POLLS: usize = 10;
 const SAVE_POLLS: usize = 5 * 60 * 10;
 
 /// Waits for a source that has only begun to write, as Engrampa does. It unpacks after the drag is
-/// over and never tells when it is done, so this waits until the folder stops changing.
+/// over and never tells when it is done, so this waits until the folder stops changing. Returns
+/// whether it did.
 #[cfg(feature = "x11")]
-pub(super) async fn wait_for_saved_files(files: &PromisedFiles, executor: &BackgroundExecutor) {
+pub(super) async fn wait_for_saved_files(
+    files: &PromisedFiles,
+    executor: &BackgroundExecutor,
+) -> bool {
     let mut seen = Vec::new();
     let mut quiet_polls = 0;
     for _ in 0..SAVE_POLLS {
@@ -161,10 +165,11 @@ pub(super) async fn wait_for_saved_files(files: &PromisedFiles, executor: &Backg
         let found = found.await;
         quiet_polls = if found == seen { quiet_polls + 1 } else { 0 };
         if quiet_polls >= SAVE_QUIET_POLLS && !found.is_empty() {
-            return;
+            return true;
         }
         seen = found;
     }
+    false
 }
 
 /// The files in the folder and in those inside of it, with their sizes.

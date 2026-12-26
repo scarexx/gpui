@@ -1889,7 +1889,9 @@ impl X11Client {
         let executor = self.with_common(|common| common.foreground_executor.clone());
         let timer = executor.background_executor();
         let deliver = async move {
-            wait_for_saved_files(&files, &timer).await;
+            if !wait_for_saved_files(&files, &timer).await {
+                return;
+            }
             // Another drag may be over a window by now.
             loop {
                 let Some(state) = client.upgrade() else {
