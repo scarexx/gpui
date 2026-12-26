@@ -77,11 +77,14 @@ impl<S: CpuSurface> WindowState<S> {
                 FileDropEvent::Exited | FileDropEvent::Ended => {
                     Some(PlatformInput::FileDrop(event))
                 }
-                FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. } => {
+                FileDropEvent::Submit { .. }
+                | FileDropEvent::ContentSubmit { .. }
+                | FileDropEvent::PromiseSubmit { .. } => {
                     Some(PlatformInput::FileDrop(FileDropEvent::Exited))
                 }
                 FileDropEvent::Entered { .. }
                 | FileDropEvent::ContentEntered { .. }
+                | FileDropEvent::PromiseEntered { .. }
                 | FileDropEvent::Pending { .. } => None,
             };
         }

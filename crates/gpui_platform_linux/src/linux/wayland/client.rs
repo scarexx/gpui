@@ -20,7 +20,7 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use calloop_wayland_source::WaylandSource;
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use gpui_util::{ResultExt as _, collections::FxHashMap};
 use wayland_backend::client::ObjectId;
@@ -90,14 +90,15 @@ use super::{
 
 use super::cpu_surface::BufferAvailability;
 use crate::linux::RendererContext;
-use crate::linux::dropped_content::{ContentFormat, choose_content, content_kinds};
+use crate::linux::dropped_content::{DragContent, deliver_entries, has_delivered};
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, DragOffer, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TRANSFER_TIME, TitlebarDoubleClick, apply_composed_text,
-    capslock_from_xkb, cursor_style_to_icon_names, external_drag_offer, keystroke_from_xkb,
-    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal, take_compose_state,
+    capslock_from_xkb, copy_fd, cursor_style_to_icon_names, external_drag_offer,
+    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal,
+    take_compose_state,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -110,14 +111,14 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, ClipboardEntry, ClipboardItem,
-    CursorStyle, DevicePixels, ExternalContent, ExternalDragPayload, FileDropEvent,
-    ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource,
-    SharedString, Size, Task, TouchPhase, Touches, WindowAppearance, WindowButtonLayout,
-    WindowKind, WindowParams, point, popup::PopupOptions, px, size,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DevicePixels,
+    ExternalContent, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, PromisedFiles, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, Task,
+    TouchPhase, Touches, WindowAppearance, WindowButtonLayout, WindowKind, WindowParams, point,
+    popup::PopupOptions, px, size,
 };
 use gpui_renderer_wgpu::CompositorGpuHint;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -769,19 +770,22 @@ enum DragPhase<DataOffer, Window> {
         data_offer: DataOffer,
         window: Window,
         /// The mime types to read after the drop, unless files are dragged.
-        content: Vec<(String, ContentFormat)>,
+        content: DragContent<String>,
     },
 }
 
 /// How long a source can take to send all of the dropped content. Dropped files wait for it.
 const CONTENT_READ_TIME: Duration = Duration::from_secs(60);
 
+/// The same for a file, which can be far larger.
+const FILE_READ_TIME: Duration = Duration::from_secs(10 * 60);
+
 /// Content that was dropped on a window and has to be read.
 struct ContentDrop<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
     data_offer: DataOffer,
     window: Window,
     position: Point<Pixels>,
-    content: Vec<(String, ContentFormat)>,
+    content: DragContent<String>,
 }
 
 /// What becomes of a drag whose URI list has no files.
@@ -895,15 +899,15 @@ where
         &mut self,
         data_offer: DataOffer,
         window: Window,
-        content: Vec<(String, ContentFormat)>,
+        content: DragContent<String>,
     ) -> (Window, FileDropEvent) {
-        let (position, kinds) = (self.position, content_kinds(&content));
+        let event = content.enter_event(self.position);
         self.phase = DragPhase::Entered {
             data_offer,
             window: window.clone(),
             content,
         };
-        (window, FileDropEvent::ContentEntered { position, kinds })
+        (window, event)
     }
 
     /// Continues a drag with its content, because its URI list had no files.
@@ -912,7 +916,7 @@ where
         read: &Rc<DragRead>,
         data_offer: DataOffer,
         window: Window,
-        content: Vec<(String, ContentFormat)>,
+        content: DragContent<String>,
     ) -> Option<ContentDrag<DataOffer, Window>> {
         if let Some(position) = read.dropped_at.take() {
             return Some(ContentDrag::Dropped(ContentDrop {
@@ -984,7 +988,7 @@ where
             self.phase = DragPhase::Entered {
                 data_offer,
                 window: window.clone(),
-                content: Vec::new(),
+                content: DragContent::default(),
             };
             (self.position, None)
         } else {
@@ -4355,7 +4359,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
-        let mut content = Vec::new();
+        let mut content = DragContent::default();
         let mut has_files = false;
         // GPUI still has the text that comes back into the window that it was dragged out of.
         let returns = if let wl_data_device::Event::Enter { surface, .. } = &event {
@@ -4387,16 +4391,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 .map(|window| window.accepted_content())
                 .unwrap_or_default();
             let types = DataOffer::drag_types(&state.data_offers, offer);
-            content = choose_content(types, None, accepted)
-                .into_iter()
-                .map(|(index, format)| (types[index].clone(), format))
-                .collect();
+            if !is_blocked {
+                content = DragContent::choose(types, None, accepted, |index| types[index].clone());
+            }
             has_files = !is_blocked && DataOffer::offers_files(&state.data_offers, offer);
             if returns && !is_blocked {
                 offer.accept(*serial, Some(TEXT_MIME_TYPES[0].to_owned()));
             } else if has_files {
                 offer.accept(*serial, Some(FILE_LIST_MIME_TYPE.to_owned()));
-            } else if let Some((mime_type, _)) = content.first() {
+            } else if let Some(mime_type) = content.first_type() {
                 offer.accept(*serial, Some(mime_type.clone()));
             } else {
                 state.data_offers.retain(|tracked| tracked.inner != *offer);
@@ -4631,36 +4634,69 @@ impl Drop for DropTargetGuard {
 }
 
 impl ContentDrop {
-    /// Asks for all types at once and reads them in the background.
-    fn request(&self, executor: &BackgroundExecutor) -> Task<Vec<ClipboardEntry>> {
-        let pipes: Vec<_> = self
-            .content
-            .iter()
-            .filter_map(|(mime_type, format)| {
-                let pipe = Pipe::new().log_err()?;
-                // SAFETY: The write end stays open through the receive request.
-                self.data_offer.receive(mime_type.clone(), unsafe {
-                    BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                });
-                Some((pipe.read, format.clone()))
-            })
-            .collect();
-        let deadline = Instant::now() + CONTENT_READ_TIME;
-        executor.spawn(async move {
-            pipes
-                .into_iter()
-                .filter_map(|(pipe, format)| {
-                    let bytes = read_fd_with_limit(
-                        pipe,
-                        PIPE_READ_TIMEOUT,
-                        ExternalContent::MAX_BYTES,
-                        deadline,
-                    );
-                    format.entry(bytes.log_err()?)
+    /// Asks for all types at once and reads them in the background. The window gets the returned
+    /// events.
+    fn read(
+        data_offer: &wl_data_offer::WlDataOffer,
+        content: DragContent<String>,
+        position: Point<Pixels>,
+        executor: &BackgroundExecutor,
+    ) -> Task<Vec<FileDropEvent>> {
+        let request = |mime_type: String| {
+            let pipe = Pipe::new().log_err()?;
+            // SAFETY: The write end stays open through the receive request.
+            data_offer.receive(mime_type, unsafe {
+                BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+            });
+            Some(pipe.read)
+        };
+        match content {
+            DragContent::Entries(entries) => {
+                let entries = entries.into_iter();
+                let pipes: Vec<_> = entries
+                    .filter_map(|(mime_type, format)| Some((request(mime_type)?, format)))
+                    .collect();
+                let deadline = Instant::now() + CONTENT_READ_TIME;
+                executor.spawn(async move {
+                    let entries = pipes.into_iter().filter_map(|(pipe, format)| {
+                        let bytes = read_fd_with_limit(
+                            pipe,
+                            PIPE_READ_TIMEOUT,
+                            ExternalContent::MAX_BYTES,
+                            deadline,
+                        );
+                        format.entry(bytes.log_err()?)
+                    });
+                    deliver_entries(entries.collect(), position)
                 })
-                .collect()
-        })
+            }
+            DragContent::File(files, sources) => {
+                let pipe = sources
+                    .into_iter()
+                    .next()
+                    .and_then(|(mime_type, _)| request(mime_type));
+                executor.spawn(async move {
+                    let written = pipe
+                        .context("no pipe")
+                        .and_then(|pipe| write_promised_file(pipe, &files));
+                    match written.log_err() {
+                        Some(()) => files.deliver(position),
+                        None => vec![FileDropEvent::Exited],
+                    }
+                })
+            }
+        }
     }
+}
+
+fn write_promised_file(pipe: FileDescriptor, files: &PromisedFiles) -> anyhow::Result<()> {
+    files.create_folder()?;
+    let mut file = files.create_file(0)?.context("the file has no name")?;
+    let deadline = Instant::now() + FILE_READ_TIME;
+    copy_fd(pipe, &mut file, PIPE_READ_TIMEOUT, u64::MAX, deadline)?;
+    // A source that can't deliver the file closes the pipe too.
+    anyhow::ensure!(!file.is_empty(), "the source sent nothing");
+    Ok(())
 }
 
 impl WaylandClientStatePtr {
@@ -4671,11 +4707,18 @@ impl WaylandClientStatePtr {
         delivered: Option<oneshot::Sender<()>>,
         executor: &ForegroundExecutor,
     ) {
-        let read = dropped.request(&executor.background_executor());
+        let ContentDrop {
+            data_offer,
+            window,
+            position,
+            content,
+        } = dropped;
+        let executor_for_read = executor.background_executor();
+        let read = ContentDrop::read(&data_offer, content, position, &executor_for_read);
         let this = self.clone();
         executor
             .spawn(async move {
-                this.deliver_content(dropped, read.await);
+                this.deliver_content(data_offer, window, read.await);
                 if let Some(delivered) = delivered {
                     let _ = delivered.send(());
                 }
@@ -4684,13 +4727,12 @@ impl WaylandClientStatePtr {
     }
 
     /// Announces dropped content to its window, or the end of the drag if the source sent nothing.
-    fn deliver_content(&self, dropped: ContentDrop, entries: Vec<ClipboardEntry>) {
-        let ContentDrop {
-            data_offer,
-            window,
-            position,
-            content: _,
-        } = dropped;
+    fn deliver_content(
+        &self,
+        data_offer: wl_data_offer::WlDataOffer,
+        window: WaylandWindowStatePtr,
+        mut events: Vec<FileDropEvent>,
+    ) {
         let client = self.0.upgrade();
         if let Some(client) = client
             && client
@@ -4699,14 +4741,13 @@ impl WaylandClientStatePtr {
                 .get(&window.surface().id())
                 .is_some_and(|live| live.ptr_eq(&window))
         {
-            let has_content = !entries.is_empty() && !window.is_blocked();
-            let event = if has_content {
-                let item = ClipboardItem { entries };
-                FileDropEvent::ContentSubmit { position, item }
-            } else {
-                FileDropEvent::Exited
-            };
-            dispatch_drop_input(&client, &window, PlatformInput::FileDrop(event));
+            if window.is_blocked() {
+                events = vec![FileDropEvent::Exited];
+            }
+            let has_content = has_delivered(&events);
+            for event in events {
+                dispatch_drop_input(&client, &window, PlatformInput::FileDrop(event));
+            }
             if has_content {
                 data_offer.finish();
             }
@@ -4722,7 +4763,11 @@ fn dispatch_drop_input(
 ) {
     let _guard = matches!(
         input,
-        PlatformInput::FileDrop(FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. })
+        PlatformInput::FileDrop(
+            FileDropEvent::Submit { .. }
+                | FileDropEvent::ContentSubmit { .. }
+                | FileDropEvent::PromiseSubmit { .. }
+        )
     )
     .then(|| {
         let surface_id = window.surface().id();
@@ -8097,8 +8142,46 @@ mod tests {
     }
 
     #[test]
+    fn a_promised_file_is_written_as_the_source_sends_it() {
+        let files = || {
+            PromisedFiles::new([gpui::PromisedFile {
+                name: "a.pdf".into(),
+                is_directory: false,
+            }])
+            .unwrap()
+        };
+        let bytes: Vec<u8> = (0..300_000).map(|at| at as u8).collect();
+        let mut pipe = Pipe::new().unwrap();
+        let source = std::thread::spawn({
+            let bytes = bytes.clone();
+            move || pipe.write.write_all(&bytes).unwrap()
+        });
+        let promised = files();
+        write_promised_file(pipe.read, &promised).unwrap();
+        source.join().unwrap();
+        let events = promised.deliver(Point::default());
+        let [FileDropEvent::PromiseSubmit { paths, .. }] = &events[..] else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert!(std::fs::read(&paths.paths()[0]).unwrap() == bytes);
+        std::fs::remove_dir_all(paths.paths()[0].parent().unwrap()).unwrap();
+
+        let refused = Pipe::new().unwrap();
+        drop(refused.write);
+        let promised = files();
+        assert!(write_promised_file(refused.read, &promised).is_err());
+        let folder = promised.folder().to_owned();
+        drop(promised);
+        assert!(!folder.exists());
+    }
+
+    #[test]
     fn dropped_content_is_taken_once_and_confirmed_later() {
-        let content = || vec![("text/plain".to_owned(), ContentFormat::Text)];
+        let types = [(
+            "text/plain".to_owned(),
+            crate::linux::dropped_content::ContentFormat::Text,
+        )];
+        let content = || DragContent::Entries(types.to_vec());
         let [enter, drop] = [point(px(1.), px(2.)), point(px(3.), px(4.))];
         let entered = |event| {
             matches!(event, FileDropEvent::ContentEntered { position, kinds }
@@ -8113,7 +8196,7 @@ mod tests {
         assert!(drag.handle_motion(drop).is_some());
         let (dropped, delivered) = drag.take_dropped_content().expect("a drop");
         assert_eq!((dropped.window, dropped.position), ("A", drop));
-        assert_eq!(dropped.content, content());
+        assert!(matches!(dropped.content, DragContent::Entries(entries) if entries == types));
         assert!(drag.take_dropped_content().is_none());
         assert!(drag.handle_leave().is_none());
         // Files that are dragged meanwhile wait for it.

@@ -1,7 +1,8 @@
 //! Drags text out of a window into another Wayland client, with a virtual pointer.
 use super::*;
 use crate::linux::shared_memory::SharedMemory;
-use gpui::{Empty, ExternalDragPayload, TextDrag};
+use futures::channel::mpsc;
+use gpui::{Empty, ExternalDragPayload, ExternalPaths, TextDrag};
 use std::{
     io::Read as _,
     os::{fd::AsFd as _, unix::net::UnixStream},
@@ -292,31 +293,38 @@ fn isolated_sway_text_is_dragged_to_another_program() {
     });
 }
 
-async fn drag_text(cx: &mut AsyncApp) {
-    // Sway tiles the two windows next to each other, in the order in which they open.
-    let drops = Rc::new(Cell::new(0));
+/// Opens a window that Sway tiles and waits until it is drawn.
+async fn open_tiled<V: Render>(
+    cx: &mut AsyncApp,
+    build: impl FnOnce() -> V + 'static,
+) -> WindowHandle<V> {
     let (send, drawn) = oneshot::channel();
-    let source = cx
-        .open_window(
-            WindowOptions {
-                app_id: Some("text-drag-source".into()),
-                ..Default::default()
-            },
-            {
-                let drops = drops.clone();
-                move |window, cx| {
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |_, _| {
-                            let _ = send.send(());
-                        });
-                    });
-                    cx.new(|_| Source { drops })
-                }
-            },
-        )
+    let options = WindowOptions {
+        app_id: Some("text-drag-source".into()),
+        ..Default::default()
+    };
+    let handle = cx
+        .open_window(options, move |window, cx| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            });
+            cx.new(|_| build())
+        })
         .await
         .unwrap();
     drawn.await.unwrap();
+    handle
+}
+
+async fn drag_text(cx: &mut AsyncApp) {
+    // Sway tiles the two windows next to each other, in the order in which they open.
+    let drops = Rc::new(Cell::new(0));
+    let source = {
+        let drops = drops.clone();
+        open_tiled(cx, || Source { drops }).await
+    };
 
     let (inside, outside) = (OUTPUT.0 / 4, OUTPUT.0 * 3 / 4);
     let executor = cx.background_executor().clone();
@@ -369,4 +377,93 @@ async fn drag_text(cx: &mut AsyncApp) {
     source
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+/// Offers a file by its name and its bytes, as Chromium does with a download.
+struct FileSource(Vec<u8>);
+
+impl Render for FileSource {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let bytes = self.0.clone();
+        div()
+            .id("file-source")
+            .size_full()
+            .on_drag("dragged", |_, _, _, cx| cx.new(|_| Empty))
+            .external_drag_payload(move |_: &&str, _, _| {
+                let name = r#"application/octet-stream;name="a cat.pdf""#;
+                let file = TextDrag::new(PLAIN).with_format(name, bytes.clone());
+                Some(ExternalDragPayload::Text(file))
+            })
+    }
+}
+
+struct FileTarget(mpsc::UnboundedSender<ExternalPaths>);
+
+impl Render for FileTarget {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
+                let _ = this.0.unbounded_send(paths.clone());
+            }))
+    }
+}
+
+#[test]
+#[ignore = "requires a private Sway display"]
+fn isolated_sway_a_file_without_a_path_is_dropped() {
+    let platform = Rc::new(LinuxPlatform::new(WindowingModes::WAYLAND));
+    run_app(platform, |cx| {
+        Box::pin(async move {
+            let timeout = cx.background_executor().timer(Duration::from_secs(60));
+            futures::select! {
+                _ = drop_file(cx).fuse() => {},
+                _ = timeout.fuse() => panic!("timed out while dropping a file"),
+            }
+        })
+    });
+}
+
+async fn drop_file(cx: &mut AsyncApp) {
+    // Sway tiles the windows next to each other: the source, the one with the pointer, the target.
+    let bytes: Vec<u8> = (0..300_000).map(|at| at as u8).collect();
+    let source = {
+        let bytes = bytes.clone();
+        open_tiled(cx, || FileSource(bytes)).await
+    };
+    let executor = cx.background_executor().clone();
+    let mut pointer = executor.spawn(async move { Target::open() }).await;
+    let (send, mut dropped) = mpsc::unbounded();
+    let target = open_tiled(cx, || FileTarget(send)).await;
+    executor.timer(Duration::from_millis(300)).await;
+
+    let (from, to) = (OUTPUT.0 / 6, OUTPUT.0 * 5 / 6);
+    let _pointer = executor
+        .spawn(async move {
+            pointer.move_to(from);
+            pointer.press(ButtonState::Pressed);
+            for x in [from + 20, from + 40, to, to + 10] {
+                std::thread::sleep(Duration::from_millis(50));
+                pointer.move_to(x);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            pointer.press(ButtonState::Released);
+            pointer
+        })
+        .await;
+    let paths = dropped.next().await.unwrap();
+    let [path] = paths.paths() else {
+        panic!("unexpected paths: {paths:?}");
+    };
+    assert!(path.ends_with("a cat.pdf"));
+    assert!(std::fs::read(path).unwrap() == bytes);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    executor.timer(Duration::from_millis(300)).await;
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    for window in [source.into(), target.into()] {
+        let window: gpui::AnyWindowHandle = window;
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
 }

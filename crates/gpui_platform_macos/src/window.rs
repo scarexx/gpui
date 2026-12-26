@@ -4690,6 +4690,7 @@ fn accepts_file_drop_event(event: &FileDropEvent, active: bool) -> bool {
             FileDropEvent::Pending { .. }
                 | FileDropEvent::Submit { .. }
                 | FileDropEvent::ContentSubmit { .. }
+                | FileDropEvent::PromiseSubmit { .. }
         )
 }
 
@@ -4700,11 +4701,14 @@ fn send_file_drop_event(
     file_drop_event: FileDropEvent,
 ) -> bool {
     let external_files_dragged = match file_drop_event {
-        FileDropEvent::Entered { .. } | FileDropEvent::ContentEntered { .. } => Some(true),
+        FileDropEvent::Entered { .. }
+        | FileDropEvent::ContentEntered { .. }
+        | FileDropEvent::PromiseEntered { .. } => Some(true),
         FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
         FileDropEvent::Pending { .. }
         | FileDropEvent::Submit { .. }
-        | FileDropEvent::ContentSubmit { .. } => None,
+        | FileDropEvent::ContentSubmit { .. }
+        | FileDropEvent::PromiseSubmit { .. } => None,
     };
 
     let lock = window_state.lock();

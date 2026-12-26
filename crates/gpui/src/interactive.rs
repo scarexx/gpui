@@ -1071,6 +1071,13 @@ pub enum FileDropEvent {
         /// The kinds that the source offers and the window accepts.
         kinds: ExternalContentKinds,
     },
+    /// Files that the source writes only after the drop have entered the window.
+    PromiseEntered {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// Where the files are going to be. Nothing is there yet.
+        paths: ExternalPaths,
+    },
     /// The files or the content are being dragged over the window
     Pending {
         /// The position of the mouse relative to the window.
@@ -1087,6 +1094,13 @@ pub enum FileDropEvent {
         position: Point<Pixels>,
         /// The content. It has at least one entry.
         item: ClipboardItem,
+    },
+    /// Files that the source had only promised have been dropped onto the window and are on disk.
+    PromiseSubmit {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The paths of the files, which can differ from the ones that entered.
+        paths: ExternalPaths,
     },
     /// The user has stopped dragging the files over the window.
     Exited,
@@ -1166,7 +1180,9 @@ impl PlatformInput {
                 | FileDropEvent::Pending { position }
                 | FileDropEvent::Submit { position }
                 | FileDropEvent::ContentEntered { position, .. }
-                | FileDropEvent::ContentSubmit { position, .. },
+                | FileDropEvent::ContentSubmit { position, .. }
+                | FileDropEvent::PromiseEntered { position, .. }
+                | FileDropEvent::PromiseSubmit { position, .. },
             ) => unscale(position),
             PlatformInput::Touch(event) => {
                 unscale(&mut event.position);

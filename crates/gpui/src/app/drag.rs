@@ -46,6 +46,8 @@ pub(super) struct DragState {
 struct ActiveDrag {
     owner: DragOwner,
     item: AnyDrag,
+    /// Whether the source delivers what it offers only after the drop.
+    is_undelivered: bool,
 }
 
 /// Decides which window's closing ends an active drag.
@@ -200,6 +202,7 @@ impl App {
         self.drag.active = Some(ActiveDrag {
             owner: DragOwner::Source(source_window),
             item,
+            is_undelivered: false,
         });
     }
 
@@ -331,23 +334,35 @@ impl App {
         window.refresh();
     }
 
-    /// Ends a drag of content that was dropped, but whose source has not delivered it yet. The
-    /// next drag can begin before it does, and the mouse is free for something else.
-    pub(crate) fn abandon_unread_content(&mut self) -> bool {
-        let is_unread = self.drag.active.as_ref().is_some_and(|drag| {
-            let content = drag.item.value.downcast_ref::<ExternalContent>();
-            matches!(drag.owner, DragOwner::ExternalTarget(_))
-                && content.is_some_and(|content| content.item.is_none())
-        });
-        if is_unread {
-            self.drag.active = None;
-        }
-        is_unread
+    /// Ends a drag that was dropped, but whose source has not delivered it yet. The next drag can
+    /// begin before it does, and the mouse is free for something else.
+    pub(crate) fn abandon_undelivered_drag(&mut self) -> bool {
+        self.drag
+            .active
+            .take_if(|drag| {
+                matches!(drag.owner, DragOwner::ExternalTarget(_)) && drag.is_undelivered
+            })
+            .is_some()
     }
 
-    pub(crate) fn is_dragging_external_content(&self) -> bool {
-        let drag = self.drag.active.as_ref();
-        drag.is_some_and(|drag| drag.item.value.is::<ExternalContent>())
+    /// Whether another application drags a value of the type over a window.
+    pub(crate) fn is_external_drag<T: 'static>(&self) -> bool {
+        self.drag.active.as_ref().is_some_and(|drag| {
+            matches!(drag.owner, DragOwner::ExternalTarget(_)) && drag.item.value.is::<T>()
+        })
+    }
+
+    /// Starts an external drag of something that its source delivers only after the drop.
+    pub(crate) fn enter_undelivered_drag<T: Render + Clone>(
+        &mut self,
+        window_id: WindowId,
+        position: Point<Pixels>,
+        value: T,
+    ) {
+        self.enter_platform_file_drag(window_id, position, value);
+        if let Some(drag) = &mut self.drag.active {
+            drag.is_undelivered = matches!(drag.owner, DragOwner::ExternalTarget(_));
+        }
     }
 
     /// `value` is what an external drag carries, [`ExternalPaths`] or [`ExternalContent`].
@@ -359,7 +374,7 @@ impl App {
         position: Point<Pixels>,
         value: T,
     ) {
-        self.abandon_unread_content();
+        self.abandon_undelivered_drag();
         // The platform can enter another window before it reports the source exit.
         if let Some(platform) = &self.drag.platform
             && platform.source_window != window_id
@@ -393,7 +408,11 @@ impl App {
             )
         };
         self.drag.generation = self.drag.generation.wrapping_add(1);
-        self.drag.active = Some(ActiveDrag { owner, item });
+        self.drag.active = Some(ActiveDrag {
+            owner,
+            item,
+            is_undelivered: false,
+        });
     }
 
     fn restore_platform_drag(&mut self, window_id: WindowId) -> Option<AnyDrag> {

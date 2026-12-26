@@ -43,7 +43,7 @@ use crate::clipboard::{DropFiles, text_formats, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
-use crate::dropped_content::DroppedContent;
+use crate::dropped_content::{Dropped, Received, has_delivered};
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::keyboard::{current_capslock, current_modifiers};
 use crate::messages::{
@@ -1926,18 +1926,21 @@ struct A11yAdapter {
     activation_handler: A11yActivationHandler,
 }
 
+/// How often files that arrive during another drag check whether it is over.
+const LATE_FILES_INTERVAL: Duration = Duration::from_millis(100);
+
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(
     Rc<WindowsWindowInner>,
     /// The answer to the drag over the window: `DROPEFFECT_NONE` unless the source offers something for copying.
-    Cell<DROPEFFECT>,
-    /// What to read after a drop, unless the source offers files.
-    Cell<Option<DroppedContent>>,
+    Rc<Cell<DROPEFFECT>>,
+    /// What to read after a drop, unless the source offers files on disk.
+    Cell<Option<Dropped>>,
 );
 
 impl WindowsDragDropHandler {
     fn new(window: Rc<WindowsWindowInner>) -> Self {
-        Self(window, Cell::new(DROPEFFECT_NONE), Cell::default())
+        Self(window, Rc::new(Cell::new(DROPEFFECT_NONE)), Cell::default())
     }
 
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1945,9 +1948,13 @@ impl WindowsDragDropHandler {
     }
 
     fn enabled(&self) -> bool {
-        // SAFETY: Only query the registered window, which a dialog can disable.
-        unsafe { IsWindowEnabled(self.0.hwnd).as_bool() }
+        is_enabled(&self.0)
     }
+}
+
+fn is_enabled(window: &WindowsWindowInner) -> bool {
+    // SAFETY: Only query the registered window, which a dialog can disable.
+    unsafe { IsWindowEnabled(window.hwnd).as_bool() }
 }
 
 impl WindowsDragDropHandler_Impl {
@@ -2023,12 +2030,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             }
             if self.1.get() == DROPEFFECT_NONE && (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
             {
-                let content =
-                    DroppedContent::choose(idata_obj, self.0.state.accepted_content.get());
-                let kinds = content.kinds();
-                if !kinds.is_empty() {
+                let accepted = self.0.state.accepted_content.get();
+                if let Some(content) = Dropped::choose(idata_obj, accepted) {
                     self.1.set(DROPEFFECT_COPY);
-                    self.2.set(Some(content));
                     let mut cursor_position = cursor_position;
                     ScreenToClient(self.0.hwnd, &mut cursor_position)
                         .ok()
@@ -2038,7 +2042,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                         cursor_position.y as f32,
                         self.0.state.scale_factor.get(),
                     );
-                    let event = FileDropEvent::ContentEntered { position, kinds };
+                    let event = content.enter_event(position);
+                    self.2.set(Some(content));
                     self.handle_drag_drop(PlatformInput::FileDrop(event));
                 }
             }
@@ -2141,18 +2146,46 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             cursor_position.y as f32,
             scale_factor,
         );
-        let event = match self.2.take() {
-            None => FileDropEvent::Submit { position },
-            Some(content) => match content.read(idata_obj) {
+        let events = match self.2.take() {
+            None => vec![FileDropEvent::Submit { position }],
+            Some(Dropped::Content(content)) => vec![match content.read(idata_obj) {
                 Some(item) => FileDropEvent::ContentSubmit { position, item },
-                None => {
-                    // SAFETY: OLE supplies a writable effect for this call.
-                    unsafe { *pdweffect = DROPEFFECT_NONE };
-                    FileDropEvent::Exited
+                None => FileDropEvent::Exited,
+            }],
+            Some(Dropped::Files(files)) => {
+                let executor = self.0.resources.executor.background_executor();
+                match files.receive(idata_obj, position, &executor) {
+                    Received::Now(events) => events,
+                    Received::Later(events, operation) => {
+                        let (window, effect) = (self.0.clone(), self.1.clone());
+                        let deliver = async move {
+                            let mut events = events.await;
+                            operation.finish(has_delivered(&events));
+                            // The next drag may be over the window already.
+                            while effect.get() != DROPEFFECT_NONE {
+                                executor.timer(LATE_FILES_INTERVAL).await;
+                            }
+                            if !is_enabled(&window) {
+                                events = vec![FileDropEvent::Exited];
+                            }
+                            for event in events {
+                                let input = PlatformInput::FileDrop(event);
+                                window.state.callbacks.dispatch_input(input);
+                            }
+                        };
+                        self.0.resources.executor.spawn(deliver).detach();
+                        return Ok(());
+                    }
                 }
-            },
+            }
         };
-        self.handle_drag_drop(PlatformInput::FileDrop(event));
+        if let [.., FileDropEvent::Exited] = events[..] {
+            // SAFETY: OLE supplies a writable effect for this call.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+        }
+        for event in events {
+            self.handle_drag_drop(PlatformInput::FileDrop(event));
+        }
 
         Ok(())
     }
@@ -2944,6 +2977,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 #[cfg(test)]
 pub(crate) mod tests {
     mod input;
+    mod promised_files;
 
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,

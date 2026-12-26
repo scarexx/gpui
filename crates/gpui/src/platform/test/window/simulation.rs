@@ -29,7 +29,9 @@ impl TestWindowState {
                 | FileDropEvent::ContentEntered { position, kinds: _ }
                 | FileDropEvent::Pending { position }
                 | FileDropEvent::Submit { position }
-                | FileDropEvent::ContentSubmit { position, item: _ },
+                | FileDropEvent::ContentSubmit { position, item: _ }
+                | FileDropEvent::PromiseEntered { position, paths: _ }
+                | FileDropEvent::PromiseSubmit { position, paths: _ },
             ) => (*position, self.modifiers),
             PlatformInput::ModifiersChanged(event) => {
                 self.capslock = event.capslock;

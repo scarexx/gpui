@@ -6,6 +6,7 @@ mod keyboard;
 mod keystroke;
 mod platform_callbacks;
 mod platform_info;
+mod promised_files;
 mod timer_queue;
 mod window_callbacks;
 
@@ -78,6 +79,7 @@ pub use keyboard::*;
 pub use keystroke::*;
 pub use platform_callbacks::PlatformCallbacks;
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
+pub use promised_files::{PromisedFile, PromisedFileWriter, PromisedFiles};
 #[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
 pub(crate) use test::TestPlatform;
 #[cfg(any(test, feature = "test-support"))]

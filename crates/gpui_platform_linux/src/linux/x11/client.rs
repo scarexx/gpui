@@ -15,7 +15,7 @@ use log::Level;
 use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     ops::{Deref, Range},
     path::PathBuf,
     rc::{Rc, Weak},
@@ -68,7 +68,10 @@ use crate::linux::{
     modifiers_from_xinput_info,
 };
 
-use crate::linux::dropped_content::{ContentFormat, DIRECT_SAVE, choose_content, content_kinds};
+use crate::linux::dropped_content::{
+    ContentFormat, DIRECT_SAVE, DragContent, FileSource, deliver_entries, has_delivered,
+    wait_for_saved_files,
+};
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardEntry, ClipboardItem, CursorStyle, ExternalContent,
     ExternalContentKinds, FileDropEvent, FrameRequestSource, Keystroke, Modifiers,
@@ -93,6 +96,8 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 /// can arrive as fast as it is handled, and then the queue never gets empty.
 const EVENT_TIME_SLICE: Duration = Duration::from_millis(4);
 const XDND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a source can take to write a file, such as one that it has to unpack or to download.
+const XDND_SAVE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const XDND_MAX_BYTES: usize = ExternalContent::MAX_BYTES;
 /// The names of the types cost a round trip each.
 const XDND_MAX_NAMED_TYPES: usize = 256;
@@ -179,27 +184,54 @@ struct Xdnd {
     data: XdndData,
     drop_received: bool,
     drop_time: xproto::Timestamp,
-    /// What to read after the drop if there are no files.
-    content: VecDeque<(xproto::Atom, ContentFormat)>,
-    /// The kinds of the content, once the window knows that it is dragged over it.
-    entered_content: Option<ExternalContentKinds>,
+    /// What to read after the drop if there are no files on disk.
+    content: DragContent<xproto::Atom>,
+    /// Whether the window knows that the content is dragged over it.
+    content_entered: bool,
     /// How to understand the content that is requested.
-    requested_content: Option<ContentFormat>,
+    requested_content: Option<RequestedContent>,
     received_content: Vec<ClipboardEntry>,
+    /// Whether the promised file is on disk.
+    file_written: bool,
 }
 
 impl Xdnd {
     /// Tells the window about the content at its position.
     fn content_input(&mut self) -> PlatformInput {
         let position = self.position;
-        PlatformInput::FileDrop(if self.entered_content.is_some() {
+        PlatformInput::FileDrop(if std::mem::replace(&mut self.content_entered, true) {
             FileDropEvent::Pending { position }
         } else {
-            let kinds = content_kinds(self.content.make_contiguous());
-            self.entered_content = Some(kinds);
-            FileDropEvent::ContentEntered { position, kinds }
+            self.content.enter_event(position)
         })
     }
+
+    /// Takes what to ask for next.
+    fn next_content(&mut self) -> Option<(xproto::Atom, RequestedContent)> {
+        match &mut self.content {
+            DragContent::Entries(entries) => (!entries.is_empty()).then(|| {
+                let (drag_type, format) = entries.remove(0);
+                (drag_type, RequestedContent::Entry(format))
+            }),
+            DragContent::File(_, sources) => (!sources.is_empty()).then(|| {
+                let (drag_type, source) = sources.remove(0);
+                (drag_type, RequestedContent::File(source))
+            }),
+        }
+    }
+
+    fn clear_content(&mut self) {
+        match &mut self.content {
+            DragContent::Entries(entries) => entries.clear(),
+            DragContent::File(_, sources) => sources.clear(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RequestedContent {
+    Entry(ContentFormat),
+    File(FileSource),
 }
 
 enum XdndData {
@@ -1656,8 +1688,8 @@ impl X11Client {
             let mut state = self.0.borrow_mut();
             state.xdnd_state.as_mut()?.requested_content.take()
         };
-        if let Some(format) = requested_content {
-            return self.complete_xdnd_content_request(format, result);
+        if let Some(requested) = requested_content {
+            return self.complete_xdnd_content_request(requested, result);
         }
         let abandoned = matches!(
             &result,
@@ -1722,16 +1754,16 @@ impl X11Client {
     fn request_xdnd_content(&self) -> Option<()> {
         let mut state = self.0.borrow_mut();
         let mut drag = state.xdnd_state.take()?;
-        while let Some((drag_type, format)) = drag.content.pop_front() {
-            let request = state.request_xdnd_data(drag.target, drag_type, drag.drop_time);
+        while let Some((drag_type, requested)) = drag.next_content() {
+            let request = state.request_xdnd_content(&drag, drag_type, &requested);
             if let Some(request) = request.log_err() {
                 drag.data = XdndData::Requested(request);
-                drag.requested_content = Some(format);
+                drag.requested_content = Some(requested);
                 state.xdnd_state = Some(drag);
                 return Some(());
             }
         }
-        let success = !drag.received_content.is_empty();
+        let success = drag.file_written || !drag.received_content.is_empty();
         state.xdnd_state = Some(drag);
         drop(state);
         self.end_xdnd(success)
@@ -1739,7 +1771,7 @@ impl X11Client {
 
     fn complete_xdnd_content_request(
         &self,
-        format: ContentFormat,
+        requested: RequestedContent,
         result: Result<Vec<u8>, XdndRequestFailure>,
     ) -> Option<()> {
         let mut state = self.0.borrow_mut();
@@ -1751,10 +1783,34 @@ impl X11Client {
         let abandoned = !matches!(result, Ok(_) | Err(XdndRequestFailure::Refused));
         if matches!(result, Err(XdndRequestFailure::TimedOut)) {
             // The source would not send the rest either.
-            drag.content.clear();
+            drag.clear_content();
         }
-        let entry = result.ok().and_then(|bytes| format.entry(bytes));
-        drag.received_content.extend(entry);
+        match requested {
+            RequestedContent::Entry(format) => {
+                let entry = result.ok().and_then(|bytes| format.entry(bytes));
+                drag.received_content.extend(entry);
+            }
+            RequestedContent::File(FileSource::DirectSave) => match result.as_deref() {
+                Ok([b'S', ..]) => {
+                    drag.file_written = true;
+                    drag.clear_content();
+                }
+                Ok([b'E', ..]) => drag.clear_content(),
+                // The source can't write there and may send the bytes instead.
+                Ok(_) | Err(_) => {}
+            },
+            RequestedContent::File(FileSource::Contents) => {
+                if let (DragContent::File(files, _), Ok(bytes)) = (&drag.content, result)
+                    && !bytes.is_empty()
+                {
+                    let written = files.create_file(0).and_then(|file| {
+                        let mut file = file.ok_or(std::io::ErrorKind::InvalidFilename)?;
+                        std::io::Write::write_all(&mut file, &bytes)
+                    });
+                    drag.file_written = written.log_err().is_some();
+                }
+            }
+        }
         let target = drag.target;
         state.close_xdnd_request(target, request, abandoned);
         drop(state);
@@ -1769,45 +1825,98 @@ impl X11Client {
             position,
             data,
             drop_received,
-            entered_content,
+            content,
+            content_entered,
             received_content,
+            file_written,
             drag_type: _,
             drop_time: _,
-            content: _,
             requested_content: _,
         } = state.xdnd_state.take()?;
-        let success = success && !state.is_blocked(target);
-        let has_content = !received_content.is_empty();
-        let entered =
-            matches!(data, XdndData::Received) || entered_content.is_some() || has_content;
+        let has_content = file_written || !received_content.is_empty();
+        let entered = matches!(data, XdndData::Received) || content_entered || has_content;
         if let XdndData::Requested(request) = data {
             state.close_xdnd_request(target, request, true);
         }
         let connection = state.xcb_connection.clone();
         let atoms = state.atoms;
+        let is_blocked = state.is_blocked(target);
         drop(state);
 
-        if entered && let Some(window) = self.get_window(target) {
+        let window = self.get_window(target).filter(|_| entered);
+        let success = success && !is_blocked && window.is_some();
+        let events = if !success {
+            vec![FileDropEvent::Pending { position }, FileDropEvent::Exited]
+        } else if !has_content {
+            vec![FileDropEvent::Submit { position }]
+        } else {
+            match content {
+                DragContent::Entries(_) => deliver_entries(received_content, position),
+                DragContent::File(files, _) if files.is_written() => files.deliver(position),
+                DragContent::File(files, _) => {
+                    self.deliver_later(files, target, position);
+                    vec![FileDropEvent::Exited]
+                }
+            }
+        };
+        let success = success && (file_written || has_delivered(&events));
+        if let Some(window) = window {
             if success {
                 // GPUI activates the app during the drop.
                 self.0.borrow_mut().drop_target = Some(target);
-                window.handle_input(PlatformInput::FileDrop(if has_content {
-                    let entries = received_content;
-                    let item = ClipboardItem { entries };
-                    FileDropEvent::ContentSubmit { position, item }
-                } else {
-                    FileDropEvent::Submit { position }
-                }));
+            }
+            for event in events {
+                window.handle_input(PlatformInput::FileDrop(event));
+            }
+            if success {
                 self.0.borrow_mut().drop_target = None;
-            } else {
-                window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
-                window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited));
             }
         }
         if drop_received {
             xdnd_send_finished(&connection, &atoms, target, source, success);
         }
         Some(())
+    }
+
+    /// Delivers files that the source writes only once the drag is over.
+    fn deliver_later(
+        &self,
+        files: gpui::PromisedFiles,
+        target: xproto::Window,
+        position: Point<Pixels>,
+    ) {
+        let client = Rc::downgrade(&self.0);
+        let executor = self.with_common(|common| common.foreground_executor.clone());
+        let timer = executor.background_executor();
+        let deliver = async move {
+            wait_for_saved_files(&files, &timer).await;
+            // Another drag may be over a window by now.
+            loop {
+                let Some(state) = client.upgrade() else {
+                    return;
+                };
+                if state.borrow().xdnd_state.is_none() {
+                    break;
+                }
+                drop(state);
+                timer.timer(Duration::from_millis(100)).await;
+            }
+            let Some(client) = client.upgrade().map(X11Client) else {
+                return;
+            };
+            let Some(window) = client.get_window(target) else {
+                return;
+            };
+            if client.0.borrow().is_blocked(target) {
+                return;
+            }
+            client.0.borrow_mut().drop_target = Some(target);
+            for event in files.deliver(position) {
+                window.handle_input(PlatformInput::FileDrop(event));
+            }
+            client.0.borrow_mut().drop_target = None;
+        };
+        executor.spawn(deliver).detach();
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
@@ -1959,9 +2068,10 @@ impl X11Client {
                         drop_received: false,
                         drop_time: x11rb::CURRENT_TIME,
                         content,
-                        entered_content: None,
+                        content_entered: false,
                         requested_content: None,
                         received_content: Vec::new(),
+                        file_written: false,
                     });
                     return Some(());
                 }
@@ -3493,10 +3603,7 @@ impl X11ClientState {
         source: xproto::Window,
         offered: &[xproto::Atom],
         accepted: ExternalContentKinds,
-    ) -> VecDeque<(xproto::Atom, ContentFormat)> {
-        if accepted.is_empty() {
-            return VecDeque::new();
-        }
+    ) -> DragContent<xproto::Atom> {
         let offered = offered.iter().filter(|atom| **atom != x11rb::NONE);
         let names: Vec<_> = offered
             .take(XDND_MAX_NAMED_TYPES)
@@ -3522,10 +3629,45 @@ impl X11ClientState {
             let property = get_reply(|| "Failed to get the XDnD file name", property);
             String::from_utf8(property.log_err()?.value).ok()
         });
-        choose_content(&names, file_name.as_deref(), accepted)
-            .into_iter()
-            .map(|(index, format)| (atoms[index], format))
-            .collect()
+        DragContent::choose(&names, file_name.as_deref(), accepted, |index| atoms[index])
+    }
+
+    /// Asks for a part of the dropped content.
+    fn request_xdnd_content(
+        &mut self,
+        drag: &Xdnd,
+        drag_type: xproto::Atom,
+        requested: &RequestedContent,
+    ) -> anyhow::Result<XdndRequest> {
+        let mut timeout = XDND_TIMEOUT;
+        if let (DragContent::File(files, _), RequestedContent::File(source)) =
+            (&drag.content, requested)
+        {
+            if !files.folder().exists() {
+                files.create_folder()?;
+            }
+            match source {
+                FileSource::DirectSave => {
+                    timeout = XDND_SAVE_TIMEOUT;
+                    let paths = files.paths();
+                    let path = paths.paths().first().context("no file is offered")?;
+                    let url = url::Url::from_file_path(path);
+                    let url = url.map_err(|()| anyhow::anyhow!("{path:?} has no URL"))?;
+                    check_reply(
+                        || "Failed to tell the XDnD source where to save",
+                        self.xcb_connection.change_property8(
+                            xproto::PropMode::REPLACE,
+                            drag.source,
+                            drag_type,
+                            self.atoms.TEXT_PLAIN,
+                            url.as_str().as_bytes(),
+                        ),
+                    )?;
+                }
+                FileSource::Contents => {}
+            }
+        }
+        self.request_xdnd_data(drag.target, drag_type, drag.drop_time, timeout)
     }
 
     fn start_xdnd_request(&mut self, time: xproto::Timestamp) {
@@ -3536,7 +3678,7 @@ impl X11ClientState {
             || drag.drop_received && matches!(drag.data, XdndData::RetryOnDrop)
         {
             drag.data = self
-                .request_xdnd_data(drag.target, drag.drag_type, time)
+                .request_xdnd_data(drag.target, drag.drag_type, time, XDND_TIMEOUT)
                 .log_err()
                 .map_or(XdndData::Failed, XdndData::Requested);
         }
@@ -3589,6 +3731,7 @@ impl X11ClientState {
         target: xproto::Window,
         drag_type: xproto::Atom,
         time: xproto::Timestamp,
+        timeout: Duration,
     ) -> anyhow::Result<XdndRequest> {
         let mut window = target;
         if self
@@ -3616,7 +3759,7 @@ impl X11ClientState {
                 ),
             )?;
         }
-        let deadline = Instant::now() + XDND_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut request = XdndRequest {
             window,
             time,

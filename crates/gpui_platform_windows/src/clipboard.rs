@@ -439,7 +439,7 @@ impl DropFiles {
     }
 }
 
-fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
+pub(crate) fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
     // SAFETY: The locked allocation has room for the entire slice and does not overlap it.
     unsafe {
         let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);

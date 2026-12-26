@@ -8990,6 +8990,33 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    /// Drops what the source of an external drag has delivered.
+    fn drop_delivered<T: Render + Clone>(
+        &mut self,
+        position: Point<Pixels>,
+        value: T,
+        cx: &mut App,
+    ) -> PlatformInput {
+        cx.activate(true);
+        self.mouse_position = position;
+        cx.abandon_undelivered_drag();
+        let is_free = !cx.has_active_drag();
+        if is_free {
+            cx.enter_platform_file_drag(self.handle.window_id(), position, value);
+        }
+        if is_free && cx.is_external_drag::<T>() {
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            })
+        } else {
+            // Another drag began before the source delivered it.
+            PlatformInput::FileDrop(FileDropEvent::Exited)
+        }
+    }
+
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -9030,7 +9057,9 @@ impl Window {
                 | FileDropEvent::ContentEntered { .. }
                 | FileDropEvent::Pending { .. }
                 | FileDropEvent::Submit { .. }
-                | FileDropEvent::ContentSubmit { .. },
+                | FileDropEvent::ContentSubmit { .. }
+                | FileDropEvent::PromiseEntered { .. }
+                | FileDropEvent::PromiseSubmit { .. },
             ) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             PlatformInput::KeyUp(_)
@@ -9069,7 +9098,7 @@ impl Window {
         if matches!(
             event,
             PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_)
-        ) && cx.abandon_unread_content()
+        ) && cx.abandon_undelivered_drag()
         {
             self.refresh();
         }
@@ -9149,7 +9178,16 @@ impl Window {
                 FileDropEvent::ContentEntered { position, kinds } => {
                     self.mouse_position = position;
                     let content = ExternalContent { kinds, item: None };
-                    cx.enter_platform_file_drag(self.handle.window_id(), position, content);
+                    cx.enter_undelivered_drag(self.handle.window_id(), position, content);
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    })
+                }
+                FileDropEvent::PromiseEntered { position, paths } => {
+                    self.mouse_position = position;
+                    cx.enter_undelivered_drag(self.handle.window_id(), position, paths);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -9175,8 +9213,6 @@ impl Window {
                     })
                 }
                 FileDropEvent::ContentSubmit { position, item } => {
-                    cx.activate(true);
-                    self.mouse_position = position;
                     let has =
                         |is_kind: fn(&ClipboardEntry) -> bool| item.entries().iter().any(is_kind);
                     let kinds = ExternalContentKinds {
@@ -9184,19 +9220,10 @@ impl Window {
                         text: has(|entry| matches!(entry, ClipboardEntry::String(_))),
                     };
                     let item = Some(item);
-                    let content = ExternalContent { kinds, item };
-                    cx.enter_platform_file_drag(self.handle.window_id(), position, content);
-                    if cx.is_dragging_external_content() {
-                        PlatformInput::MouseUp(MouseUpEvent {
-                            button: MouseButton::Left,
-                            position,
-                            modifiers: Modifiers::default(),
-                            click_count: 1,
-                        })
-                    } else {
-                        // Another drag began before the source delivered the content.
-                        PlatformInput::FileDrop(FileDropEvent::Exited)
-                    }
+                    self.drop_delivered(position, ExternalContent { kinds, item }, cx)
+                }
+                FileDropEvent::PromiseSubmit { position, paths } => {
+                    self.drop_delivered(position, paths, cx)
                 }
                 FileDropEvent::Exited => {
                     cx.exit_platform_file_drag(self.handle.window_id());
@@ -16164,6 +16191,62 @@ mod tests {
         assert!(heard.take().drops.is_empty());
         cx.simulate_event(submit());
         assert_eq!(heard.take().drops, [delivered]);
+    }
+
+    #[gpui::test]
+    fn promised_files_are_dropped_once_they_are_on_disk(cx: &mut TestAppContext) {
+        struct FileDropView(Rc<RefCell<Vec<ExternalPaths>>>);
+
+        impl Render for FileDropView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.0.clone();
+                div()
+                    .size_full()
+                    .on_drop(move |paths: &ExternalPaths, _, _| {
+                        drops.borrow_mut().push(paths.clone())
+                    })
+            }
+        }
+
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view(|_, _| FileDropView(drops.clone()));
+        let cx = &mut cx;
+        let position = point(px(30.), px(30.));
+        let paths = |path: &str| ExternalPaths([PathBuf::from(path)].into_iter().collect());
+        let enter = || FileDropEvent::PromiseEntered {
+            position,
+            paths: paths("/tmp/promised"),
+        };
+        let submit = || FileDropEvent::PromiseSubmit {
+            position,
+            paths: paths("/tmp/written"),
+        };
+
+        cx.simulate_event(enter());
+        cx.simulate_event(submit());
+        assert_eq!(drops.take(), [paths("/tmp/written")]);
+
+        // A click while the source still writes doesn't drop files that aren't there.
+        cx.simulate_event(enter());
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+        assert!(drops.take().is_empty());
+        cx.simulate_event(submit());
+        assert_eq!(drops.take(), [paths("/tmp/written")]);
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+
+        // Late files don't end another drag in its place.
+        let other = paths("/tmp/other");
+        cx.simulate_event(enter());
+        cx.simulate_event(FileDropEvent::Exited);
+        cx.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: other.clone(),
+        });
+        cx.simulate_event(submit());
+        assert!(drops.take().is_empty());
+        cx.simulate_event(FileDropEvent::Submit { position });
+        assert_eq!(drops.take(), [other]);
     }
 
     #[gpui::test]

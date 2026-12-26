@@ -498,6 +498,53 @@ fn content_is_only_read_after_a_drop_on_a_window_that_accepts_it() {
 }
 
 #[test]
+fn a_file_without_a_path_is_only_read_after_the_drop() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    // It takes files, but no other content.
+    let window = session.open_window(1, WindowKind::Normal);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    window.on_input(Box::new({
+        let heard = heard.clone();
+        move |input| {
+            heard.borrow_mut().push(input);
+            Default::default()
+        }
+    }));
+    let wm_base = session.bound("xdg_wm_base");
+    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let manager = session.bound("wl_data_device_manager");
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+    let offer = 0xff00_0000;
+    let file = r#"application/octet-stream;name="a cat.pdf""#;
+
+    session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+    for mime_type in ["text/html", file, "text/plain"] {
+        let mime_type = string_arguments(mime_type);
+        session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+    }
+    let enter = [offer, surface, 0, 0, offer];
+    session.emit(device, wl_data_device::EVT_ENTER_OPCODE, &enter);
+    let accepted = session.last_request(offer, wl_data_offer::REQ_ACCEPT_OPCODE);
+    assert_eq!(string(&accepted[1..]), file);
+    let receive = wl_data_offer::REQ_RECEIVE_OPCODE;
+    assert!(session.requests(offer, receive).is_empty());
+    let heard = heard.take();
+    let [PlatformInput::FileDrop(FileDropEvent::PromiseEntered { paths, .. })] = &heard[..] else {
+        panic!("unexpected input: {heard:?}");
+    };
+    let [path] = paths.paths() else {
+        panic!("unexpected paths: {paths:?}");
+    };
+    assert!(path.ends_with("a cat.pdf") && !path.parent().unwrap().exists());
+
+    session.emit(device, wl_data_device::EVT_DROP_OPCODE, &[]);
+    let read = session.requests(offer, receive);
+    let read: Vec<_> = read.iter().map(|words| string(words)).collect();
+    assert_eq!(read, [file]);
+}
+
+#[test]
 fn copied_files_can_be_pasted_in_file_managers() {
     let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
     let _window = session.open_window(1, WindowKind::Normal);

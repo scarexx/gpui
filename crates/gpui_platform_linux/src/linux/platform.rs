@@ -1835,19 +1835,33 @@ pub(super) fn read_fd_with_timeout(
     read_fd_with_limit(fd, timeout, CLIPBOARD_MAX_BYTES, deadline)
 }
 
-/// Reads a pipe that another program writes until that program closes it. Fails after a pause of
-/// `timeout`, once there are more than `limit` bytes, or at `deadline`, however steadily the bytes
-/// arrive.
+/// Reads a pipe into memory. See [`copy_fd`] for what ends it.
 #[cfg(feature = "wayland")]
 pub(super) fn read_fd_with_limit(
-    mut fd: filedescriptor::FileDescriptor,
+    fd: filedescriptor::FileDescriptor,
     timeout: Duration,
     limit: usize,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>> {
-    fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
-    let mut chunk = [0u8; 8192];
+    copy_fd(fd, &mut buffer, timeout, limit as u64, deadline)?;
+    Ok(buffer)
+}
+
+/// Reads a pipe that another program writes until that program closes it. Fails after a pause of
+/// `timeout`, once there are more than `limit` bytes, or at `deadline`, however steadily the bytes
+/// arrive.
+#[cfg(feature = "wayland")]
+pub(super) fn copy_fd(
+    mut fd: filedescriptor::FileDescriptor,
+    target: &mut impl std::io::Write,
+    timeout: Duration,
+    limit: u64,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    fd.set_non_blocking(true)?;
+    let mut left_bytes = limit;
+    let mut chunk = [0u8; 64 * 1024];
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -1872,11 +1886,14 @@ pub(super) fn read_fd_with_limit(
             anyhow::bail!("timed out waiting for data on pipe after {timeout:?}");
         }
         match fd.read(&mut chunk) {
-            Ok(0) => return Ok(buffer),
-            Ok(len) if len > limit - buffer.len() => {
+            Ok(0) => return Ok(()),
+            Ok(len) if len as u64 > left_bytes => {
                 anyhow::bail!("got more than {limit} bytes on pipe")
             }
-            Ok(len) => buffer.extend_from_slice(&chunk[..len]),
+            Ok(len) => {
+                target.write_all(&chunk[..len])?;
+                left_bytes -= len as u64;
+            }
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::Interrupted => {}

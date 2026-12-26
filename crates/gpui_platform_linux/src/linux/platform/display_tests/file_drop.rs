@@ -344,6 +344,150 @@ pub(super) async fn check_content(cx: &mut AsyncApp) {
         .unwrap();
 }
 
+/// How a source delivers a file that it doesn't have on disk.
+#[derive(Clone, Copy, Debug)]
+enum Saving {
+    /// It writes the files with these names next to the one that the window asks for.
+    Writes(&'static [&'static str]),
+    /// It can't write there and sends the bytes.
+    Sends,
+    /// It fails.
+    Fails,
+    /// It never answers, and another drag begins.
+    Leaves,
+}
+
+/// Drops files that the source writes only after the drop, such as an attachment of a mail.
+pub(super) async fn check_promised(cx: &mut AsyncApp) {
+    let (drops, mut dropped) = mpsc::unbounded();
+    let (drag_moves, _dragged) = mpsc::unbounded();
+    let handle = open_window(cx, point(px(40.), px(40.)), move |_| DropTarget {
+        drops,
+        drag_moves,
+    })
+    .await;
+    let target = x11_window(handle, cx).parse().unwrap();
+    for (name, saving, expected) in [
+        (
+            "a report.pdf",
+            Saving::Writes(&["a report.pdf"]),
+            &["a report.pdf"][..],
+        ),
+        ("../../ё.pdf", Saving::Writes(&["ё.pdf"]), &["ё.pdf"]),
+        // Engrampa offers this name and unpacks what was dragged after it has said so.
+        (
+            "xds.txt",
+            Saving::Writes(&["b.txt", "a.txt"]),
+            &["a.txt", "b.txt"],
+        ),
+        ("a report.pdf", Saving::Sends, &["a report.pdf"]),
+        ("a report.pdf", Saving::Fails, &[]),
+        ("a report.pdf", Saving::Leaves, &[]),
+    ] {
+        let drag = async move { drag_promised(target, name, saving) };
+        let (accepted, folder) = cx.background_executor().spawn(drag).await;
+        assert_eq!(accepted, !expected.is_empty(), "{name} {saving:?}");
+        let paths = if accepted {
+            dropped.next().await.unwrap()
+        } else {
+            Vec::new()
+        };
+        assert!(dropped.try_recv().is_err(), "{name} {saving:?}");
+        let expected: Vec<_> = expected.iter().map(|name| folder.join(name)).collect();
+        assert_eq!(paths, expected, "{name} {saving:?}");
+        assert!(!cx.update(|cx| cx.has_active_drag()), "{name} {saving:?}");
+        assert_eq!(folder.exists(), accepted, "{name} {saving:?}");
+        for path in &paths {
+            assert_eq!(std::fs::read(path).unwrap(), b"contents");
+        }
+        if accepted {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+/// Returns whether the window took the files, and the folder that it chose for them.
+fn drag_promised(target: u32, name: &str, saving: Saving) -> (bool, PathBuf) {
+    let (connection, source) = connect_source();
+    let atom = |name: &str| atom(&connection, name);
+    let send = |name: &str, data: [u32; 5]| send(&connection, target, name, data);
+    let save = atom("XdndDirectSave0");
+    connection
+        .change_property8(
+            PropMode::REPLACE,
+            source,
+            save,
+            atom("text/plain"),
+            name.as_bytes(),
+        )
+        .unwrap();
+    let position = position_inside(&connection, target);
+    let position = [source, 0, position, 0, atom("XdndActionCopy")];
+    let contents = atom("application/octet-stream");
+    send("XdndEnter", [source, 5 << 24, contents, save, 0]);
+    send("XdndPosition", position);
+    let (status, finished) = (atom("XdndStatus"), atom("XdndFinished"));
+    let (mut answers, mut path) = (0, PathBuf::new());
+    loop {
+        match connection.wait_for_event().unwrap() {
+            Event::SelectionRequest(request) if request.target == save => {
+                let url = connection
+                    .get_property(false, source, save, 0_u32, 0, 4096)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                let url = url::Url::parse(str::from_utf8(&url.value).unwrap()).unwrap();
+                path = url.to_file_path().unwrap();
+                let offered = path.file_name().unwrap().to_string_lossy().into_owned();
+                let answer = match saving {
+                    Saving::Writes(names) if names.contains(&offered.as_str()) => {
+                        std::fs::write(&path, "contents").unwrap();
+                        b"S"
+                    }
+                    Saving::Writes(_) => b"S",
+                    Saving::Sends => b"F",
+                    Saving::Fails => b"E",
+                    Saving::Leaves => {
+                        std::fs::write(&path, "cont").unwrap();
+                        send("XdndEnter", [source, 5 << 24, 0, 0, 0]);
+                        continue;
+                    }
+                };
+                write(&connection, request, answer);
+                notify(&connection, request);
+            }
+            Event::SelectionRequest(request) => {
+                assert!(matches!(saving, Saving::Sends) && request.target == contents);
+                write(&connection, request, b"contents");
+                notify(&connection, request);
+            }
+            Event::ClientMessage(message) if message.type_ == status => {
+                assert_eq!(message.data.as_data32()[1] & 1, 1);
+                assert_eq!(path, PathBuf::new(), "the window asked before the drop");
+                answers += 1;
+                match answers {
+                    1 => send("XdndPosition", position),
+                    2 => send("XdndDrop", [source, 0, 0, 0, 0]),
+                    _ => {}
+                }
+            }
+            Event::ClientMessage(message) if message.type_ == finished => {
+                let accepted = message.data.as_data32()[1] == 1;
+                if let Saving::Writes(names) = saving {
+                    for name in names {
+                        std::fs::write(path.with_file_name(name), "contents").unwrap();
+                    }
+                }
+                return (accepted, path.parent().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Drops content whose source refuses the types without data. Returns how many types the window
 /// asked for before the drop, and whether it took the content.
 fn drag_content(target: u32, offered: &[(&str, Option<Vec<u8>>)]) -> (usize, bool) {

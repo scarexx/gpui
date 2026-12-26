@@ -307,8 +307,9 @@ pub use platform::layer_shell;
 pub use platform::{
     A11yActionHandler, A11yActivationHandler, A11yDeactivationHandler, AtlasBackend, AtlasState,
     AtlasTextureList, AtlasTextureStorage, BufferRelease, HeadlessAtlasBackend, InputRegion,
-    PlatformDispatcher, SharedAtlas, SystemNotificationResponses, TasksIncluded, TimerQueue,
-    WakeQueueReceiver, WakeQueueSender, run_runnable, spawn_background_threads,
+    PlatformDispatcher, PromisedFile, PromisedFileWriter, PromisedFiles, SharedAtlas,
+    SystemNotificationResponses, TasksIncluded, TimerQueue, WakeQueueReceiver, WakeQueueSender,
+    run_runnable, spawn_background_threads,
 };
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
