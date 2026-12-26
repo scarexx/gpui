@@ -1,0 +1,1 @@
+gpui_platform_windows: Prevent overflow panics, out-of-memory crashes, and invalid non-finite or out-of-range glyph and font ID accesses when measuring, rasterizing, or laying out text with DirectWrite.

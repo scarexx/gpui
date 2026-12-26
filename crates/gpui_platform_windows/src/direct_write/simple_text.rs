@@ -29,7 +29,9 @@ impl DirectWriteState {
     }
 
     fn simple_text_needs_no_typography(&self, font_id: FontId) -> bool {
-        let font = &self.fonts[font_id.0];
+        let Some(font) = self.fonts.get(font_id.0) else {
+            return false;
+        };
         *font.simple_text_needs_no_typography.get_or_init(|| {
             // The features also apply to glyphs from the fallback fonts.
             font.fallbacks.is_none()

@@ -345,6 +345,9 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        if !font_size.as_f32().is_finite() || font_size <= Pixels::ZERO {
+            return glyphless_layout(text, Pixels::ZERO);
+        }
         let mut scratch = LINE_SCRATCH.take();
         scratch.plain_text.has_new_text = false;
         let mut state = self.state.read();
@@ -886,6 +889,15 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
+        if !font_size.as_f32().is_finite() || font_size <= Pixels::ZERO {
+            return Ok(glyphless_layout(text, Pixels::ZERO));
+        }
+        if font_runs
+            .iter()
+            .any(|run| self.fonts.get(run.font_id.0).is_none())
+        {
+            return Ok(glyphless_layout(text, font_size));
+        }
         let tab_interval = if let Some(first_run) = font_runs.first() {
             let font_id = first_run.font_id;
             let cached_interval = &self.fonts[font_id.0].tab_interval_em;
@@ -895,12 +907,18 @@ impl DirectWriteState {
                     let space = self.glyph_for_char(font_id, ' ').unwrap_or(GlyphId(0));
                     let advance = self.get_advance(font_id, space)?.width;
                     let units_per_em = self.font_metrics(font_id).units_per_em;
-                    let interval = 4.0 * advance / units_per_em as f32;
+                    let interval = if units_per_em > 0 {
+                        4.0 * advance / units_per_em as f32
+                    } else {
+                        0.0
+                    };
                     *cached_interval.get_or_init(|| interval)
                 }
             };
-            // DirectWrite rejects a tab stop of zero.
-            (interval > 0.0).then(|| font_size * interval)
+            // DirectWrite rejects a tab stop of zero or non-finite values.
+            (interval.is_finite() && interval > 0.0)
+                .then(|| font_size * interval)
+                .filter(|tab| tab.as_f32().is_finite() && *tab > Pixels::ZERO)
         } else {
             None
         };
@@ -1394,8 +1412,20 @@ impl DirectWriteState {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        let Some(font_info) = self.fonts.get(font_id.0) else {
+            return FontMetrics {
+                units_per_em: 0,
+                ascent: 0.0,
+                descent: 0.0,
+                line_gap: 0.0,
+                underline_position: 0.0,
+                underline_thickness: 0.0,
+                cap_height: 0.0,
+                x_height: 0.0,
+                bounding_box: Bounds::default(),
+            };
+        };
         unsafe {
-            let font_info = &self.fonts[font_id.0];
             let mut metrics = std::mem::zeroed();
             font_info.font_face.GetMetrics(&mut metrics);
 
@@ -1476,12 +1506,18 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Option<IDWriteGlyphRunAnalysis>> {
+        if self.fonts.get(params.font_id.0).is_none() || checked_em_size(params).is_none() {
+            return Ok(None);
+        }
         let batch = self.glyph_batches.lock().take(params);
         let mut glyph_ids = Vec::with_capacity(batch.len());
         let mut params = params.clone();
         for glyph_id in batch {
+            let Ok(glyph_index) = u16::try_from(glyph_id.0) else {
+                continue;
+            };
             if !params.is_emoji {
-                glyph_ids.push(glyph_id.0 as u16);
+                glyph_ids.push(glyph_index);
                 continue;
             }
             params.glyph_id = glyph_id;
@@ -1758,6 +1794,10 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Bounds<DevicePixels>> {
+        let glyph_id = checked_glyph_id(params.glyph_id)?;
+        if self.fonts.get(params.font_id.0).is_none() || checked_em_size(params).is_none() {
+            return Ok(Bounds::default());
+        }
         // Every picture is asked for again below, which reports its errors.
         if let Err(error) = self.rasterize_batch(components, params) {
             log::debug!("Failed to rasterize glyphs together: {error:#}");
@@ -1770,6 +1810,9 @@ impl DirectWriteState {
                 .flatten()
             {
                 Some(ColorGlyph::Bitmap { bounds, pixels }) => {
+                    if checked_raster_rect(bounds, 4).is_err() {
+                        return Ok(Bounds::default());
+                    }
                     const MAX_HANDOFF_PIXELS: i64 = 256 * 256;
                     let pixel_count =
                         i64::from(bounds.size.width.0) * i64::from(bounds.size.height.0);
@@ -1792,7 +1835,7 @@ impl DirectWriteState {
         } else {
             Vec::new()
         };
-        let glyph_ids = [params.glyph_id.0 as u16];
+        let glyph_ids = [glyph_id];
         let monochrome = if color_layers.is_empty() {
             Some(self.glyph_analysis(components, params, &glyph_ids)?)
         } else {
@@ -1810,15 +1853,26 @@ impl DirectWriteState {
         let mut union: Option<Bounds<DevicePixels>> = None;
         for analysis in analyses {
             let rect = unsafe { analysis.GetAlphaTextureBounds(texture_type)? };
-            let bounds = Bounds::from_corners(
-                point(rect.left.into(), rect.top.into()),
-                point(rect.right.into(), rect.bottom.into()),
-            );
-            if !bounds.is_empty() {
-                union = Some(union.map_or(bounds, |union| union.union(&bounds)));
+            let raw_width = i64::from(rect.right) - i64::from(rect.left);
+            let raw_height = i64::from(rect.bottom) - i64::from(rect.top);
+            if raw_width <= 0 || raw_height <= 0 {
+                continue;
             }
+            let Some(bounds) = checked_texture_bounds(rect) else {
+                return Ok(Bounds::default());
+            };
+            union = match union {
+                None => Some(bounds),
+                Some(existing) => match checked_union_bounds(existing, bounds) {
+                    Some(combined) => Some(combined),
+                    None => return Ok(Bounds::default()),
+                },
+            };
         }
         let bounds = union.unwrap_or_default();
+        if !bounds.is_empty() && checked_raster_rect(bounds, 4).is_err() {
+            return Ok(Bounds::default());
+        }
         const MAX_HANDOFF_PIXELS: i64 = 256 * 256;
         const MAX_HANDOFF_LAYERS: usize = 64;
         let pixels = i64::from(bounds.size.width.0) * i64::from(bounds.size.height.0);
@@ -1844,7 +1898,7 @@ impl DirectWriteState {
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        self.fonts[font_id.0].glyph_for_char(ch)
+        self.fonts.get(font_id.0)?.glyph_for_char(ch)
     }
 
     fn rasterize_glyph(
@@ -1853,15 +1907,30 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
-            anyhow::bail!("glyph bounds are empty");
-        }
+        let glyph_id = checked_glyph_id(params.glyph_id)?;
+        anyhow::ensure!(
+            self.fonts.get(params.font_id.0).is_some(),
+            "invalid font id {:?}",
+            params.font_id
+        );
+        anyhow::ensure!(
+            checked_em_size(params).is_some(),
+            "invalid glyph font size {:?} or scale factor {}",
+            params.font_size,
+            params.scale_factor
+        );
+        let bytes_per_pixel = if params.is_emoji || params.subpixel_rendering {
+            4
+        } else {
+            1
+        };
+        checked_raster_rect(glyph_bounds, bytes_per_pixel)?;
 
         let measured = self.measured.try_lock().and_then(|mut slot| {
             slot.take_if(|entry| entry.params == *params && entry.bounds == glyph_bounds)
         });
         let analysis = measured.map(|entry| entry.analysis);
-        let glyph_ids = [params.glyph_id.0 as u16];
+        let glyph_ids = [glyph_id];
         if params.is_emoji {
             match analysis {
                 Some(GlyphAnalysis::ColorBitmap(pixels)) => {
@@ -1916,17 +1985,12 @@ impl DirectWriteState {
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
         if !params.subpixel_rendering {
-            let mut bitmap_data =
-                vec![0u8; glyph_bounds.size.width.0 as usize * glyph_bounds.size.height.0 as usize];
+            let (rect, _pixel_count, byte_len) = checked_raster_rect(glyph_bounds, 1)?;
+            let mut bitmap_data = vec![0u8; byte_len];
             unsafe {
                 glyph_analysis.CreateAlphaTexture(
                     DWRITE_TEXTURE_ALIASED_1x1,
-                    &RECT {
-                        left: glyph_bounds.origin.x.0,
-                        top: glyph_bounds.origin.y.0,
-                        right: glyph_bounds.size.width.0 + glyph_bounds.origin.x.0,
-                        bottom: glyph_bounds.size.height.0 + glyph_bounds.origin.y.0,
-                    },
+                    &rect,
                     &mut bitmap_data,
                 )?;
             }
@@ -1934,22 +1998,17 @@ impl DirectWriteState {
             return Ok(bitmap_data);
         }
 
-        let width = glyph_bounds.size.width.0 as usize;
-        let height = glyph_bounds.size.height.0 as usize;
-        let pixel_count = width * height;
-
-        let mut bitmap_data = vec![0u8; pixel_count * 4];
+        let (rect, pixel_count, byte_len) = checked_raster_rect(glyph_bounds, 4)?;
+        let rgb_len = pixel_count
+            .checked_mul(3)
+            .context("glyph subpixel byte size overflow")?;
+        let mut bitmap_data = vec![0u8; byte_len];
 
         unsafe {
             glyph_analysis.CreateAlphaTexture(
                 DWRITE_TEXTURE_CLEARTYPE_3x1,
-                &RECT {
-                    left: glyph_bounds.origin.x.0,
-                    top: glyph_bounds.origin.y.0,
-                    right: glyph_bounds.size.width.0 + glyph_bounds.origin.x.0,
-                    bottom: glyph_bounds.size.height.0 + glyph_bounds.origin.y.0,
-                },
-                &mut bitmap_data[..pixel_count * 3],
+                &rect,
+                &mut bitmap_data[..rgb_len],
             )?;
         }
 
@@ -1978,7 +2037,8 @@ impl DirectWriteState {
         layers: Vec<ColorLayer>,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
-        let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
+        checked_raster_rect(glyph_bounds, 4)?;
+        let mut bitmap = ColorGlyphBitmap::try_new(glyph_bounds.size)?;
         let rendering_params = system_font_rendering_params();
         let mut coverage = Vec::new();
         for layer in layers {
@@ -1987,15 +2047,20 @@ impl DirectWriteState {
                     .analysis
                     .GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)?
             };
-            let layer_size = size(
-                layer_bounds.right - layer_bounds.left,
-                layer_bounds.bottom - layer_bounds.top,
-            );
-            if layer_size.width <= 0 || layer_size.height <= 0 {
+            let raw_width = i64::from(layer_bounds.right) - i64::from(layer_bounds.left);
+            let raw_height = i64::from(layer_bounds.bottom) - i64::from(layer_bounds.top);
+            if raw_width <= 0 || raw_height <= 0 {
                 continue;
             }
+            let Some(checked_layer) = checked_texture_bounds(layer_bounds) else {
+                anyhow::bail!("color glyph layer bounds exceed raster limit");
+            };
+            let layer_size = size(checked_layer.size.width.0, checked_layer.size.height.0);
+            let layer_pixels = (layer_size.width as usize)
+                .checked_mul(layer_size.height as usize)
+                .context("color glyph layer size overflow")?;
             coverage.clear();
-            coverage.resize((layer_size.width * layer_size.height) as usize, 0);
+            coverage.resize(layer_pixels, 0);
             unsafe {
                 layer.analysis.CreateAlphaTexture(
                     DWRITE_TEXTURE_ALIASED_1x1,
@@ -2003,15 +2068,17 @@ impl DirectWriteState {
                     &mut coverage,
                 )?
             };
+            let offset_x = layer_bounds
+                .left
+                .checked_sub(glyph_bounds.origin.x.0)
+                .context("color glyph layer x offset overflow")?;
+            let offset_y = layer_bounds
+                .top
+                .checked_sub(glyph_bounds.origin.y.0)
+                .context("color glyph layer y offset overflow")?;
             bitmap.composite(
                 layer.color,
-                bounds(
-                    point(
-                        layer_bounds.left - glyph_bounds.origin.x.0,
-                        layer_bounds.top - glyph_bounds.origin.y.0,
-                    ),
-                    layer_size,
-                ),
+                bounds(point(offset_x, offset_y), layer_size),
                 &coverage,
                 rendering_params,
             );
@@ -2020,20 +2087,24 @@ impl DirectWriteState {
     }
 
     fn get_typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+        let font = &self
+            .fonts
+            .get(font_id.0)
+            .context("invalid font id")?
+            .font_face;
+        let glyph_indices = [checked_glyph_id(glyph_id)?];
         unsafe {
-            let font = &self.fonts[font_id.0].font_face;
-            let glyph_indices = [glyph_id.0 as u16];
             let mut metrics = [DWRITE_GLYPH_METRICS::default()];
             font.GetDesignGlyphMetrics(glyph_indices.as_ptr(), 1, metrics.as_mut_ptr(), false)?;
 
             let metrics = &metrics[0];
-            let advance_width = metrics.advanceWidth as i32;
-            let advance_height = metrics.advanceHeight as i32;
-            let left_side_bearing = metrics.leftSideBearing;
-            let right_side_bearing = metrics.rightSideBearing;
-            let top_side_bearing = metrics.topSideBearing;
-            let bottom_side_bearing = metrics.bottomSideBearing;
-            let vertical_origin_y = metrics.verticalOriginY;
+            let advance_width = i64::from(metrics.advanceWidth);
+            let advance_height = i64::from(metrics.advanceHeight);
+            let left_side_bearing = i64::from(metrics.leftSideBearing);
+            let right_side_bearing = i64::from(metrics.rightSideBearing);
+            let top_side_bearing = i64::from(metrics.topSideBearing);
+            let bottom_side_bearing = i64::from(metrics.bottomSideBearing);
+            let vertical_origin_y = i64::from(metrics.verticalOriginY);
 
             let y_offset = vertical_origin_y + bottom_side_bearing - advance_height;
             let width = advance_width - (left_side_bearing + right_side_bearing);
@@ -2053,9 +2124,13 @@ impl DirectWriteState {
     }
 
     fn get_advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+        let font = &self
+            .fonts
+            .get(font_id.0)
+            .context("invalid font id")?
+            .font_face;
+        let glyph_indices = [checked_glyph_id(glyph_id)?];
         unsafe {
-            let font = &self.fonts[font_id.0].font_face;
-            let glyph_indices = [glyph_id.0 as u16];
             let mut metrics = [DWRITE_GLYPH_METRICS::default()];
             font.GetDesignGlyphMetrics(glyph_indices.as_ptr(), 1, metrics.as_mut_ptr(), false)?;
 
@@ -2134,6 +2209,118 @@ fn color_run_glyph_id(layer: &DWRITE_COLOR_GLYPH_RUN, fallback: GlyphId) -> u16 
 const MAX_BITMAP_GLYPH_DIM: u32 = 4096;
 const MAX_BITMAP_GLYPH_ORIGIN: f32 = 4. * MAX_BITMAP_GLYPH_DIM as f32;
 const MAX_BITMAP_GLYPH_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GLYPH_DIM: i32 = MAX_BITMAP_GLYPH_DIM as i32;
+const MAX_GLYPH_BYTES: usize = MAX_BITMAP_GLYPH_BYTES as usize;
+const MAX_GLYPH_PIXELS: usize = MAX_GLYPH_BYTES / 4;
+
+fn checked_em_size(params: &RenderGlyphParams) -> Option<f32> {
+    let font_size = params.font_size.as_f32();
+    let scale_factor = params.scale_factor;
+    if !font_size.is_finite()
+        || font_size <= 0.0
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return None;
+    }
+    let em_size = font_size * scale_factor;
+    (em_size.is_finite() && em_size > 0.0).then_some(em_size)
+}
+
+fn checked_glyph_id(glyph_id: GlyphId) -> Result<u16> {
+    u16::try_from(glyph_id.0).map_err(|_| anyhow::anyhow!("glyph id {} out of range", glyph_id.0))
+}
+
+fn checked_texture_bounds(rect: RECT) -> Option<Bounds<DevicePixels>> {
+    let width = i64::from(rect.right) - i64::from(rect.left);
+    let height = i64::from(rect.bottom) - i64::from(rect.top);
+    if width <= 0
+        || height <= 0
+        || width > i64::from(MAX_GLYPH_DIM)
+        || height > i64::from(MAX_GLYPH_DIM)
+    {
+        return None;
+    }
+    let bytes = width.checked_mul(height)?.checked_mul(4)?;
+    if bytes > MAX_GLYPH_BYTES as i64 {
+        return None;
+    }
+    Some(Bounds {
+        origin: point(DevicePixels(rect.left), DevicePixels(rect.top)),
+        size: size(DevicePixels(width as i32), DevicePixels(height as i32)),
+    })
+}
+
+fn checked_union_bounds(
+    a: Bounds<DevicePixels>,
+    b: Bounds<DevicePixels>,
+) -> Option<Bounds<DevicePixels>> {
+    let left = i64::from(a.origin.x.0).min(i64::from(b.origin.x.0));
+    let top = i64::from(a.origin.y.0).min(i64::from(b.origin.y.0));
+    let right = (i64::from(a.origin.x.0) + i64::from(a.size.width.0))
+        .max(i64::from(b.origin.x.0) + i64::from(b.size.width.0));
+    let bottom = (i64::from(a.origin.y.0) + i64::from(a.size.height.0))
+        .max(i64::from(b.origin.y.0) + i64::from(b.size.height.0));
+    let rect = RECT {
+        left: i32::try_from(left).ok()?,
+        top: i32::try_from(top).ok()?,
+        right: i32::try_from(right).ok()?,
+        bottom: i32::try_from(bottom).ok()?,
+    };
+    checked_texture_bounds(rect)
+}
+
+fn checked_raster_rect(
+    glyph_bounds: Bounds<DevicePixels>,
+    bytes_per_pixel: usize,
+) -> Result<(RECT, usize, usize)> {
+    let width = glyph_bounds.size.width.0;
+    let height = glyph_bounds.size.height.0;
+    anyhow::ensure!(width > 0 && height > 0, "glyph bounds are empty");
+    anyhow::ensure!(
+        width <= MAX_GLYPH_DIM && height <= MAX_GLYPH_DIM,
+        "glyph dimensions {}x{} exceed maximum {}",
+        width,
+        height,
+        MAX_GLYPH_DIM
+    );
+    let right = glyph_bounds
+        .origin
+        .x
+        .0
+        .checked_add(width)
+        .context("glyph bounds right coordinate overflow")?;
+    let bottom = glyph_bounds
+        .origin
+        .y
+        .0
+        .checked_add(height)
+        .context("glyph bounds bottom coordinate overflow")?;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .context("glyph pixel count overflow")?;
+    anyhow::ensure!(
+        pixel_count <= MAX_GLYPH_PIXELS,
+        "glyph pixel count {pixel_count} exceeds maximum {MAX_GLYPH_PIXELS}"
+    );
+    let byte_len = pixel_count
+        .checked_mul(bytes_per_pixel)
+        .context("glyph byte size overflow")?;
+    anyhow::ensure!(
+        byte_len <= MAX_GLYPH_BYTES,
+        "glyph buffer size {byte_len} exceeds maximum {MAX_GLYPH_BYTES}"
+    );
+    Ok((
+        RECT {
+            left: glyph_bounds.origin.x.0,
+            top: glyph_bounds.origin.y.0,
+            right,
+            bottom,
+        },
+        pixel_count,
+        byte_len,
+    ))
+}
 
 fn strip_outline_formats(format: DWRITE_GLYPH_IMAGE_FORMATS) -> DWRITE_GLYPH_IMAGE_FORMATS {
     DWRITE_GLYPH_IMAGE_FORMATS(
@@ -2384,18 +2571,16 @@ struct ColorGlyphBitmap {
 }
 
 impl ColorGlyphBitmap {
-    fn new(size: Size<DevicePixels>) -> Self {
-        let width = size.width.0.max(0) as usize;
-        let height = size.height.0.max(0) as usize;
-        let len = width * height;
-        Self {
-            width,
-            height,
+    fn try_new(size: Size<DevicePixels>) -> Result<Self> {
+        let (_, len, _) = checked_raster_rect(Bounds::new(Point::default(), size), 4)?;
+        Ok(Self {
+            width: size.width.0 as usize,
+            height: size.height.0 as usize,
             blue: vec![0.0; len],
             green: vec![0.0; len],
             red: vec![0.0; len],
             alpha: vec![0.0; len],
-        }
+        })
     }
 
     fn composite(
@@ -2405,6 +2590,9 @@ impl ColorGlyphBitmap {
         coverage: &[u8],
         rendering_params: &FontRenderingParams,
     ) {
+        if bounds.size.width <= 0 || bounds.size.height <= 0 {
+            return;
+        }
         let FontRenderingParams {
             gamma_ratios,
             grayscale_enhanced_contrast,
@@ -2419,17 +2607,27 @@ impl ColorGlyphBitmap {
         let brightness = color_brightness([red, green, blue]);
         let contrast = light_on_dark_contrast(grayscale_enhanced_contrast, brightness);
 
-        let width = self.width as i32;
-        let height = self.height as i32;
-        let left = bounds.origin.x.clamp(0, width);
-        let right = (bounds.origin.x + bounds.size.width).clamp(left, width);
-        let top = bounds.origin.y.clamp(0, height);
-        let bottom = (bounds.origin.y + bounds.size.height).clamp(top, height);
+        let width = i64::from(self.width as i32);
+        let height = i64::from(self.height as i32);
+        let origin_x = i64::from(bounds.origin.x);
+        let origin_y = i64::from(bounds.origin.y);
+        let left = origin_x.clamp(0, width);
+        let right = (origin_x + i64::from(bounds.size.width)).clamp(left, width);
+        let top = origin_y.clamp(0, height);
+        let bottom = (origin_y + i64::from(bounds.size.height)).clamp(top, height);
         let len = (right - left) as usize;
-        let skipped_columns = (left - bounds.origin.x) as usize;
+        if len == 0 {
+            return;
+        }
+        let skipped_columns = (left - origin_x) as usize;
+        let stride = bounds.size.width as usize;
         for y in top..bottom {
-            let coverage_start =
-                (y - bounds.origin.y) as usize * bounds.size.width as usize + skipped_columns;
+            let Some(coverage_start) = ((y - origin_y) as usize)
+                .checked_mul(stride)
+                .and_then(|row| row.checked_add(skipped_columns))
+            else {
+                return;
+            };
             let pixel_start = y as usize * self.width + left as usize;
             let pixels = pixel_start..pixel_start + len;
             // Equal-length slices let the compiler drop the bounds checks in the loop below.
@@ -5208,6 +5406,228 @@ mod tests {
             glyphs[0].position.x
         );
         assert!(glyphs[3].position.x < layout.width);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_oversized_and_overflowing_glyph_and_layout_inputs_are_rejected() -> Result<()> {
+        use super::{
+            ColorGlyphBitmap, MAX_GLYPH_DIM, checked_texture_bounds, checked_union_bounds,
+        };
+        use gpui::{Bounds, DevicePixels, FontId, Pixels, point, size};
+        use windows::Win32::Foundation::RECT;
+
+        let fonts = DirectWriteTextSystem::new()?;
+        let segoe = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let glyph_id = fonts
+            .glyph_for_char(segoe, 'A')
+            .context("Segoe UI missing 'A'")?;
+
+        let valid_params = RenderGlyphParams {
+            font_id: segoe,
+            glyph_id,
+            font_size: px(16.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        };
+        let valid_bounds = fonts.glyph_raster_bounds(&valid_params)?;
+        assert!(!valid_bounds.is_empty());
+
+        // Non-finite, non-positive, and overflowed font_size / scale_factor inputs must return
+        // empty raster bounds and Err from rasterize_glyph without panicking or OOMing.
+        for is_emoji in [false, true] {
+            for (font_size, scale_factor) in [
+                (0.0, 1.0),
+                (-16.0, 1.0),
+                (f32::NAN, 1.0),
+                (f32::INFINITY, 1.0),
+                (f32::NEG_INFINITY, 1.0),
+                (16.0, 0.0),
+                (16.0, -1.0),
+                (16.0, f32::NAN),
+                (16.0, f32::INFINITY),
+                (f32::MAX, 2.0),
+            ] {
+                let params = RenderGlyphParams {
+                    font_size: px(font_size),
+                    scale_factor,
+                    is_emoji,
+                    ..valid_params.clone()
+                };
+                let bounds = fonts.glyph_raster_bounds(&params)?;
+                assert!(
+                    bounds.is_empty(),
+                    "expected empty bounds for is_emoji={is_emoji}, font_size={font_size}, scale_factor={scale_factor}, got {bounds:?}"
+                );
+                assert!(
+                    fonts.rasterize_glyph(&params, valid_bounds).is_err(),
+                    "expected rasterize_glyph Err for is_emoji={is_emoji}, font_size={font_size}, scale_factor={scale_factor}"
+                );
+            }
+        }
+
+        // Direct rasterize_glyph calls with empty, negative, overflowing, or oversized bounds
+        // must fail cleanly instead of panicking or allocating gigabytes.
+        for bad_bounds in [
+            Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(0), DevicePixels(10)),
+            ),
+            Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(-4), DevicePixels(10)),
+            ),
+            Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(10), DevicePixels(-4)),
+            ),
+            Bounds::new(
+                point(DevicePixels(i32::MAX), DevicePixels(0)),
+                size(DevicePixels(4), DevicePixels(4)),
+            ),
+            Bounds::new(
+                point(DevicePixels(0), DevicePixels(i32::MAX)),
+                size(DevicePixels(4), DevicePixels(4)),
+            ),
+            Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(MAX_GLYPH_DIM + 1), DevicePixels(8)),
+            ),
+            Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(4096), DevicePixels(4096)),
+            ),
+        ] {
+            for (is_emoji, subpixel) in [(false, false), (false, true), (true, false)] {
+                let params = RenderGlyphParams {
+                    is_emoji,
+                    subpixel_rendering: subpixel,
+                    ..valid_params.clone()
+                };
+                assert!(
+                    fonts.rasterize_glyph(&params, bad_bounds).is_err(),
+                    "expected Err for bounds={bad_bounds:?} is_emoji={is_emoji} subpixel={subpixel}"
+                );
+            }
+        }
+
+        // Out-of-range glyph IDs and font IDs must not truncate or panic.
+        let bad_glyph = RenderGlyphParams {
+            glyph_id: GlyphId(u32::from(u16::MAX) + 1),
+            ..valid_params
+        };
+        assert!(fonts.glyph_raster_bounds(&bad_glyph).is_err());
+        assert!(fonts.rasterize_glyph(&bad_glyph, valid_bounds).is_err());
+        assert!(fonts.typographic_bounds(segoe, bad_glyph.glyph_id).is_err());
+        assert!(fonts.advance(segoe, bad_glyph.glyph_id).is_err());
+
+        let bad_font = FontId(999_999);
+        let bad_font_params = RenderGlyphParams {
+            font_id: bad_font,
+            ..valid_params
+        };
+        assert_eq!(
+            fonts.glyph_raster_bounds(&bad_font_params)?,
+            Bounds::default()
+        );
+        assert!(
+            fonts
+                .rasterize_glyph(&bad_font_params, valid_bounds)
+                .is_err()
+        );
+        assert!(fonts.glyph_for_char(bad_font, 'A').is_none());
+        assert!(fonts.typographic_bounds(bad_font, glyph_id).is_err());
+        assert!(fonts.advance(bad_font, glyph_id).is_err());
+        let bad_metrics = fonts.font_metrics(bad_font);
+        assert_eq!(bad_metrics.units_per_em, 0);
+        assert_eq!(bad_metrics.ascent, 0.0);
+        assert_eq!(bad_metrics.descent, 0.0);
+
+        // ColorGlyphBitmap must reject empty, negative, overflowing, and oversized canvases.
+        assert!(ColorGlyphBitmap::try_new(size(DevicePixels(0), DevicePixels(8))).is_err());
+        assert!(ColorGlyphBitmap::try_new(size(DevicePixels(-4), DevicePixels(8))).is_err());
+        assert!(ColorGlyphBitmap::try_new(size(DevicePixels(4096), DevicePixels(4096))).is_err());
+
+        // Non-finite, zero, negative font sizes or invalid font runs in layout_line must return
+        // an empty layout without crashing.
+        let runs = [FontRun {
+            font_id: segoe,
+            len: 3,
+        }];
+        for bad_size in [0.0, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let layout = fonts.layout_line("abc", px(bad_size), &runs);
+            assert!(
+                layout.runs.is_empty() && layout.width == Pixels::ZERO,
+                "expected empty layout for font_size={bad_size}, got {layout:?}"
+            );
+        }
+        let bad_run_layout = fonts.layout_line(
+            "abc",
+            px(16.0),
+            &[FontRun {
+                font_id: bad_font,
+                len: 3,
+            }],
+        );
+        assert!(bad_run_layout.runs.is_empty());
+
+        // Boundary checks for helper guards.
+        assert!(
+            checked_texture_bounds(RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16
+            })
+            .is_some()
+        );
+        assert!(
+            checked_texture_bounds(RECT {
+                left: 10,
+                top: 0,
+                right: 5,
+                bottom: 16
+            })
+            .is_none()
+        );
+        assert!(
+            checked_texture_bounds(RECT {
+                left: i32::MIN,
+                top: 0,
+                right: i32::MAX,
+                bottom: 16
+            })
+            .is_none()
+        );
+        assert!(
+            checked_texture_bounds(RECT {
+                left: 0,
+                top: 0,
+                right: 4096,
+                bottom: 4096
+            })
+            .is_none()
+        );
+        assert!(
+            checked_union_bounds(
+                Bounds::new(
+                    point(DevicePixels(-2000), DevicePixels(0)),
+                    size(DevicePixels(10), DevicePixels(10))
+                ),
+                Bounds::new(
+                    point(DevicePixels(3000), DevicePixels(0)),
+                    size(DevicePixels(10), DevicePixels(10))
+                ),
+            )
+            .is_none()
+        );
+
         Ok(())
     }
 }

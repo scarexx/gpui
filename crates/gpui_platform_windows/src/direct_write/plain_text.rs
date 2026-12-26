@@ -205,6 +205,9 @@ impl PlainTextScratch {
             )
         }
         .log_err()?;
+        if metrics.Base.designUnitsPerEm == 0 {
+            return None;
+        }
         let scale = font_size / f32::from(metrics.Base.designUnitsPerEm);
         self.placed.clear();
         let glyphs = self.glyphs[range].iter().zip(&self.design_advances);
@@ -438,9 +441,9 @@ impl DirectWriteState {
     ) -> Option<LineLayout> {
         if font_runs.iter().map(|run| run.len).sum::<usize>() != text.len()
             || !font_runs.iter().all(|run| {
-                self.fonts[run.font_id.0]
-                    .draws_own_face
-                    .load(Ordering::Relaxed)
+                self.fonts
+                    .get(run.font_id.0)
+                    .is_some_and(|font| font.draws_own_face.load(Ordering::Relaxed))
             })
         {
             scratch.plain_text.has_new_text = true;
