@@ -6,7 +6,6 @@
 
 use std::{
     any::Any,
-    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, Condvar, LazyLock, Mutex, PoisonError},
     thread,
@@ -20,7 +19,8 @@ use gpui::{
 use crate::{
     Canvas, DamageRegion,
     atlas::Tiles,
-    glyph::Glyphs,
+    blend::{self, Wash},
+    glyph::{Glyphs, transformed_bounds},
     gradient::Ramps,
     image,
     paint::Strips,
@@ -294,8 +294,12 @@ fn worker_loop(id: usize, shared: Arc<(Mutex<Shared>, Condvar)>) {
 pub(crate) struct Batches<'a>(Vec<Batch<'a>>);
 
 struct Batch<'a> {
-    /// No other rows show any of the primitives.
-    rows: Range<i32>,
+    /// No pixels outside this region are touched by any primitive in the batch.
+    bounds: DamageRegion,
+    /// Whether any primitive in this batch may hide a large opaque region.
+    has_opaque_cover: bool,
+    /// Whether any later primitive in this batch or a later batch may hide a large opaque region.
+    has_later_cover: bool,
     primitives: Primitives<'a>,
 }
 
@@ -310,6 +314,20 @@ enum Primitives<'a> {
     PolychromeSprites(&'a [PolychromeSprite]),
 }
 
+fn quad_may_cover(quad: &Quad) -> bool {
+    let size = quad.bounds.size;
+    if size.width.as_f32() * size.height.as_f32() < COVERED as f32 {
+        return false;
+    }
+    match quad.background.kind() {
+        BackgroundKind::Solid(color) => color.a >= 1.0,
+        BackgroundKind::LinearGradient { stops, .. } => {
+            stops.iter().all(|stop| stop.color.a >= 1.0)
+        }
+        BackgroundKind::PatternSlash { .. } | BackgroundKind::Checkerboard { .. } => false,
+    }
+}
+
 impl<'a> Batches<'a> {
     pub(crate) fn new(scene: &'a Scene) -> Self {
         let mut batches = Self::default();
@@ -317,43 +335,76 @@ impl<'a> Batches<'a> {
             match batch {
                 PrimitiveBatch::Shadows(range) => {
                     let shadows = &scene.shadows[range];
-                    batches.push(shadows, Primitives::Shadows, |shadow| shadow.bounds);
+                    batches.push(
+                        shadows,
+                        Primitives::Shadows,
+                        |shadow| shadow.bounds,
+                        |_| false,
+                    );
                 }
                 PrimitiveBatch::Quads(range) => {
                     let quads = &scene.quads[range];
-                    batches.push(quads, Primitives::Quads, |quad| quad.bounds);
+                    batches.push(quads, Primitives::Quads, |quad| quad.bounds, quad_may_cover);
                 }
                 PrimitiveBatch::Paths(range) => {
                     let paths = &scene.paths[range];
-                    batches.push(paths, Primitives::Paths, |path| path.bounds());
+                    batches.push(paths, Primitives::Paths, |path| path.bounds(), |_| false);
                 }
                 PrimitiveBatch::Underlines(range) => {
                     let underlines = &scene.underlines[range];
-                    batches.push(underlines, Primitives::Underlines, |line| line.bounds);
+                    batches.push(
+                        underlines,
+                        Primitives::Underlines,
+                        |line| line.bounds,
+                        |_| false,
+                    );
                 }
                 PrimitiveBatch::MonochromeSprites { range, .. } => {
                     let sprites = &scene.monochrome_sprites[range];
-                    batches.push(sprites, Primitives::MonochromeSprites, |sprite| {
-                        sprite.transformation.transform_bounds(sprite.bounds)
-                    });
+                    batches.push(
+                        sprites,
+                        Primitives::MonochromeSprites,
+                        |sprite| transformed_bounds(&sprite.transformation, sprite.bounds),
+                        |_| false,
+                    );
                 }
                 PrimitiveBatch::SubpixelSprites { range, .. } => {
                     let sprites = &scene.subpixel_sprites[range];
-                    batches.push(sprites, Primitives::SubpixelSprites, |sprite| {
-                        sprite.transformation.transform_bounds(sprite.bounds)
-                    });
+                    batches.push(
+                        sprites,
+                        Primitives::SubpixelSprites,
+                        |sprite| transformed_bounds(&sprite.transformation, sprite.bounds),
+                        |_| false,
+                    );
                 }
                 PrimitiveBatch::PolychromeSprites { range, .. } => {
                     let sprites = &scene.polychrome_sprites[range];
-                    batches.push(sprites, Primitives::PolychromeSprites, |sprite| {
-                        sprite.bounds
-                    });
+                    batches.push(
+                        sprites,
+                        Primitives::PolychromeSprites,
+                        |sprite| sprite.bounds,
+                        |sprite| sprite.opacity >= 1.0 && image::is_large(sprite, COVERED),
+                    );
                 }
                 #[cfg(gpui_custom_passes)]
                 PrimitiveBatch::Customs(_) => {}
                 // Only macOS has surfaces and composes native views.
                 PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
             }
+        }
+        let mut has_later = false;
+        for batch in batches.0.iter_mut().rev() {
+            let multiple_in_batch = match batch.primitives {
+                Primitives::Quads(quads) => quads.len() > 1,
+                Primitives::PolychromeSprites(sprites) => sprites.len() > 1,
+                Primitives::Shadows(_)
+                | Primitives::Paths(_)
+                | Primitives::Underlines(_)
+                | Primitives::MonochromeSprites(_)
+                | Primitives::SubpixelSprites(_) => false,
+            };
+            batch.has_later_cover = has_later || (batch.has_opaque_cover && multiple_in_batch);
+            has_later |= batch.has_opaque_cover;
         }
         batches
     }
@@ -363,53 +414,75 @@ impl<'a> Batches<'a> {
         primitives: &'a [T],
         kind: fn(&'a [T]) -> Primitives<'a>,
         bounds: impl Fn(&T) -> Bounds<ScaledPixels>,
+        may_cover: impl Fn(&T) -> bool,
     ) {
         for primitives in primitives.chunks(CHUNK) {
-            let (mut top, mut bottom) = (f32::MAX, f32::MIN);
-            for bounds in primitives.iter().map(&bounds) {
-                let (first, last) = (bounds.top().as_f32(), bounds.bottom().as_f32());
-                top = if first < top { first } else { top };
-                bottom = if last > bottom { last } else { bottom };
+            // The right and the bottom edge are negated, so that all four look for the lowest number
+            // and one instruction compares them.
+            let mut edges = [f32::MAX; 4];
+            for primitive in primitives {
+                let Bounds { origin, size } = bounds(primitive);
+                let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
+                let right = left + size.width.as_f32();
+                let bottom = top + size.height.as_f32();
+                for (edge, other) in edges.iter_mut().zip([left, top, -right, -bottom]) {
+                    *edge = if other < *edge { other } else { *edge };
+                }
             }
+            let [left, top, right, bottom] = edges;
             self.0.push(Batch {
-                rows: first_center(top)..first_center(bottom),
+                bounds: DamageRegion {
+                    left: first_center(left),
+                    top: first_center(top),
+                    right: first_center(-right),
+                    bottom: first_center(-bottom),
+                },
+                has_opaque_cover: primitives.iter().any(&may_cover),
+                has_later_cover: false,
                 primitives: kind(primitives),
             });
         }
     }
 
-    /// Finds the last opaque, unbordered, sharp-cornered quad that overwrites every pixel of
-    /// `area`, so that the background and everything under the quad can be left out.
+    /// Finds the last opaque, sharp-cornered quad that overwrites every pixel of `area`, so that
+    /// the background and everything under the quad can be left out.
+    #[cfg(test)]
     pub(crate) fn last_opaque_cover(&self, area: DamageRegion) -> Option<(usize, usize)> {
-        self.0.iter().enumerate().rev().find_map(|(index, batch)| {
-            let Primitives::Quads(quads) = batch.primitives else {
-                return None;
-            };
-            if batch.rows.start > area.top || batch.rows.end < area.bottom {
-                return None;
-            }
-            let quad = quads.iter().rposition(|quad| covers_opaquely(quad, area))?;
-            Some((index, quad))
-        })
+        self.last_opaque_cover_after(area, None)
     }
-}
 
-fn covers_opaquely(quad: &Quad, area: DamageRegion) -> bool {
-    if quad.border_widths != Edges::default() || quad.corner_radii != Corners::default() {
-        return false;
-    }
-    let is_opaque = match quad.background.kind() {
-        BackgroundKind::Solid(color) => color.a >= 1.0,
-        BackgroundKind::LinearGradient { stops, .. } => {
-            // Pixels whose centers are on its left or upper edge are only half covered.
-            let origin = quad.bounds.origin;
-            stops.iter().all(|stop| stop.color.a >= 1.0)
-                && origin.x.as_f32() <= area.left as f32
-                && origin.y.as_f32() <= area.top as f32
+    fn last_opaque_cover_after(
+        &self,
+        area: DamageRegion,
+        min_cover: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let min_batch = min_cover.map_or(0, |(batch, _)| batch);
+        let skip_non_cover =
+            (area.right - area.left) > 1 && (area.bottom - area.top) > 1 && area.area() >= COSTLY;
+        for (index, batch) in self.0.iter().enumerate().skip(min_batch).rev() {
+            if skip_non_cover && !batch.has_opaque_cover {
+                continue;
+            }
+            let Primitives::Quads(quads) = batch.primitives else {
+                continue;
+            };
+            if batch.bounds.intersect(area) != area {
+                continue;
+            }
+            if let Some(quad) = quads
+                .iter()
+                .rposition(|quad| quad::covers_opaquely(quad, area))
+            {
+                let place = (index, quad);
+                return if Some(place) > min_cover {
+                    Some(place)
+                } else {
+                    min_cover
+                };
+            }
         }
-        BackgroundKind::PatternSlash { .. } | BackgroundKind::Checkerboard { .. } => false,
-    };
-    is_opaque && covered(&quad.bounds, &quad.content_mask, area) == area
+        min_cover
+    }
 }
 
 /// A box or an image that hides everything behind it.
@@ -420,29 +493,45 @@ struct Cover {
     inside: DamageRegion,
 }
 
-/// What is left of `area` without the pixels that `covers` hide.
-fn without_covers<'a>(
+/// Writes what is left of `area` without the pixels that `covers` hide into `parts`.
+fn without_covers_into<'a>(
     area: DamageRegion,
     covers: impl Iterator<Item = &'a Cover>,
-) -> Vec<DamageRegion> {
-    let mut parts = vec![area];
+    parts: &mut Vec<DamageRegion>,
+) {
+    parts.clear();
+    if area.is_empty() {
+        return;
+    }
+    parts.push(area);
     for cover in covers {
         let mut at = 0;
-        while at < parts.len() && parts.len() < MOST_PARTS {
-            let hidden = parts[at].intersect(cover.inside);
-            if hidden.area() < COVERED {
+        while at < parts.len() {
+            let part = parts[at];
+            let hidden = part.intersect(cover.inside);
+            if hidden.is_empty() {
                 at += 1;
                 continue;
             }
-            let part = parts.swap_remove(at);
+            if hidden == part {
+                parts.swap_remove(at);
+                continue;
+            }
+            if parts.len() >= MOST_PARTS || hidden.area() < COVERED {
+                at += 1;
+                continue;
+            }
+            parts.swap_remove(at);
             parts.extend(
                 part.around(hidden)
                     .into_iter()
                     .filter(|part| !part.is_empty()),
             );
         }
+        if parts.is_empty() {
+            break;
+        }
     }
-    parts
 }
 
 /// What a thread draws with, kept from frame to frame for its caches.
@@ -454,7 +543,12 @@ pub(crate) struct Painter {
     ramps: Ramps,
     shadows: Shadows,
     paths: Paths,
+    covers: Vec<Cover>,
+    visible: Vec<DamageRegion>,
 }
+
+/// Single-level band split around a topmost opaque cover that hides at least half of the band.
+const MAX_COVER_SPLITS: usize = 1;
 
 impl Painter {
     /// Draws the rows of `frame` that `canvas` has.
@@ -469,26 +563,103 @@ impl Painter {
             } else {
                 region
             };
-            let cover = frame.batches.last_opaque_cover(part);
-            match self.opaque_image(frame, part) {
-                Some((image, inside)) if cover < Some(image) => {
-                    for part in part.around(inside) {
-                        if !part.is_empty() {
-                            let cover = frame.batches.last_opaque_cover(part);
-                            self.draw_part(frame, &mut canvas.limited(part), region, part, cover);
+            self.draw_region(frame, canvas, region, part, None, MAX_COVER_SPLITS);
+        }
+    }
+
+    fn draw_region(
+        &mut self,
+        frame: &Frame<'_>,
+        canvas: &mut Canvas<'_>,
+        region: DamageRegion,
+        part: DamageRegion,
+        min_cover: Option<(usize, usize)>,
+        depth: usize,
+    ) {
+        let cover = frame.batches.last_opaque_cover_after(part, min_cover);
+        let may_have_later = cover.map_or_else(
+            || {
+                frame
+                    .batches
+                    .0
+                    .first()
+                    .is_some_and(|batch| batch.has_opaque_cover || batch.has_later_cover)
+            },
+            |(batch, _)| frame.batches.0[batch].has_later_cover,
+        );
+        if depth > 0
+            && may_have_later
+            && let Some((occluder, inside)) = self.top_opaque_cover(frame, part, cover)
+        {
+            for around in part.around(inside) {
+                if !around.is_empty() {
+                    self.draw_region(frame, canvas, region, around, cover, depth - 1);
+                }
+            }
+            self.draw_part(
+                frame,
+                &mut canvas.limited(inside),
+                region,
+                inside,
+                Some(occluder),
+            );
+            return;
+        }
+        self.draw_part(frame, &mut canvas.limited(part), region, part, cover);
+    }
+
+    /// Finds the topmost opaque quad or image strictly later than `after` that hides at least half
+    /// of `part`, so everything behind it in `inside` can be skipped in one step.
+    fn top_opaque_cover(
+        &mut self,
+        frame: &Frame<'_>,
+        part: DamageRegion,
+        after: Option<(usize, usize)>,
+    ) -> Option<((usize, usize), DamageRegion)> {
+        let min_area = HIDDEN.max(part.area() / 2);
+        if part.area() < min_area {
+            return None;
+        }
+        let min_batch = after.map_or(0, |(batch, _)| batch + 1);
+        for (number, batch) in frame.batches.0.iter().enumerate().skip(min_batch).rev() {
+            if !batch.has_opaque_cover || batch.bounds.intersect(part).is_empty() {
+                continue;
+            }
+            match batch.primitives {
+                Primitives::Quads(quads) => {
+                    for (index, quad) in quads.iter().enumerate().rev() {
+                        if let Some(inside) = quad::opaque_part(quad, part)
+                            && inside.area() >= min_area
+                        {
+                            return Some(((number, index), inside));
                         }
                     }
-                    let canvas = &mut canvas.limited(inside);
-                    self.draw_part(frame, canvas, region, inside, Some(image));
                 }
-                _ => self.draw_part(frame, &mut canvas.limited(part), region, part, cover),
+                Primitives::PolychromeSprites(sprites) => {
+                    for (index, sprite) in sprites.iter().enumerate().rev() {
+                        if image::is_large(sprite, min_area)
+                            && let Some(inside) =
+                                image::opaque_part(sprite, frame.tiles, &mut self.shapes, part)
+                            && inside.area() >= min_area
+                        {
+                            return Some(((number, index), inside));
+                        }
+                    }
+                }
+                Primitives::Shadows(_)
+                | Primitives::Paths(_)
+                | Primitives::Underlines(_)
+                | Primitives::MonochromeSprites(_)
+                | Primitives::SubpixelSprites(_) => {}
             }
         }
+        None
     }
 
     /// Finds an opaque image that hides everything behind it in most of `part`, such as the next
     /// frame of a video, and where it does. The scene still has what is behind the image, because
     /// only the atlas knows that it is opaque.
+    #[cfg(test)]
     pub(crate) fn opaque_image(
         &mut self,
         frame: &Frame<'_>,
@@ -500,10 +671,13 @@ impl Painter {
         }
         let mut largest = None;
         for (index, batch) in frame.batches.0.iter().enumerate() {
+            if !batch.has_opaque_cover {
+                continue;
+            }
             let Primitives::PolychromeSprites(sprites) = batch.primitives else {
                 continue;
             };
-            if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
+            if batch.bounds.intersect(part).is_empty() {
                 continue;
             }
             for (sprite_index, sprite) in sprites.iter().enumerate() {
@@ -519,97 +693,179 @@ impl Painter {
         largest
     }
 
-    /// Finds what hides a part of the primitive at `place`, or of what is drawn after it.
-    fn covers(
-        &mut self,
-        frame: &Frame<'_>,
-        place: (usize, usize),
-        part: DamageRegion,
-    ) -> Vec<Cover> {
-        let mut covers = Vec::new();
-        for (number, batch) in frame.batches.0.iter().enumerate().skip(place.0) {
-            if covers.len() >= MOST_COVERS {
+    /// Populates `self.covers` with topmost opaque regions from `first_batch` onward in `part`.
+    /// Scans back-to-front so earlier covers dominated by a later cover don't consume a slot,
+    /// stopping once `MOST_COVERS` covers or a full-band cover is found.
+    fn populate_covers(&mut self, frame: &Frame<'_>, first_batch: usize, part: DamageRegion) {
+        self.covers.clear();
+        for (number, batch) in frame.batches.0.iter().enumerate().skip(first_batch).rev() {
+            if self.covers.len() >= MOST_COVERS {
                 break;
             }
-            if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
+            if !batch.has_opaque_cover || batch.bounds.intersect(part).is_empty() {
                 continue;
             }
-            let mut add = |index, inside: Option<DamageRegion>| {
-                if let Some(inside) = inside
-                    && (number, index) > place
-                    && inside.area() >= COVERED
+            let mut try_add = |index: usize, inside: Option<DamageRegion>| -> bool {
+                if self.covers.len() >= MOST_COVERS {
+                    return true;
+                }
+                let Some(inside) = inside else {
+                    return false;
+                };
+                if inside.is_empty() {
+                    return false;
+                }
+                let area = inside.area();
+                if area < COVERED {
+                    return false;
+                }
+                if self
+                    .covers
+                    .iter()
+                    .any(|later| area - inside.intersect(later.inside).area() < COVERED)
                 {
-                    covers.push(Cover {
-                        batch: number,
-                        index,
-                        inside,
-                    });
+                    return false;
                 }
+                self.covers.push(Cover {
+                    batch: number,
+                    index,
+                    inside,
+                });
+                inside == part
             };
-            match batch.primitives {
-                Primitives::Quads(quads) => {
-                    for (index, quad) in quads.iter().enumerate() {
-                        add(index, quad::opaque_part(quad, part));
-                    }
-                }
+            let done = match batch.primitives {
+                Primitives::Quads(quads) => quads
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .any(|(index, quad)| try_add(index, quad::opaque_part(quad, part))),
                 Primitives::PolychromeSprites(sprites) => {
-                    for (index, sprite) in sprites.iter().enumerate() {
-                        if image::is_large(sprite, COVERED) {
-                            let shapes = &mut self.shapes;
-                            add(index, image::opaque_part(sprite, frame.tiles, shapes, part));
-                        }
-                    }
+                    sprites.iter().enumerate().rev().any(|(index, sprite)| {
+                        image::is_large(sprite, COVERED)
+                            && try_add(
+                                index,
+                                image::opaque_part(sprite, frame.tiles, &mut self.shapes, part),
+                            )
+                    })
                 }
                 Primitives::Shadows(_)
                 | Primitives::Paths(_)
                 | Primitives::Underlines(_)
                 | Primitives::MonochromeSprites(_)
-                | Primitives::SubpixelSprites(_) => {}
+                | Primitives::SubpixelSprites(_) => false,
+            };
+            if done {
+                break;
             }
         }
-        covers
+        // Subtract largest covers first so big foreground panels collapse earlier primitives in
+        // one step instead of fragmenting them around smaller overlapping quads first.
+        self.covers
+            .sort_unstable_by_key(|cover| std::cmp::Reverse(cover.inside.area()));
     }
 
-    /// The parts of `area` where the quad or image at `place` shows. `covers` are looked for when
-    /// the first large one needs them, because most frames have none.
-    fn visible(
+    fn ensure_covers(
         &mut self,
+        covers_ready: &mut bool,
         frame: &Frame<'_>,
-        covers: &mut Option<Vec<Cover>>,
+        first_batch: usize,
+        part: DamageRegion,
+    ) {
+        if !*covers_ready {
+            self.populate_covers(frame, first_batch, part);
+            *covers_ready = true;
+        }
+    }
+
+    #[inline(always)]
+    fn is_completely_hidden(&self, place: (usize, usize), area: DamageRegion) -> bool {
+        // The largest covers come first, and one that is smaller than `area` can't hide it.
+        let pixels = area.area();
+        self.covers
+            .iter()
+            .take_while(|cover| cover.inside.area() >= pixels)
+            .any(|cover| (cover.batch, cover.index) > place && cover.inside.intersect(area) == area)
+    }
+
+    /// Writes the visible parts of `area` for the primitive at `place` into `self.visible`.
+    fn compute_visible(
+        &mut self,
+        covers_ready: &mut bool,
+        frame: &Frame<'_>,
+        first_batch: usize,
         place: (usize, usize),
         area: DamageRegion,
         part: DamageRegion,
-    ) -> Vec<DamageRegion> {
-        if area.area() < COSTLY {
-            return vec![area];
+    ) {
+        if area.is_empty() {
+            self.visible.clear();
+            return;
         }
-        let covers = covers.get_or_insert_with(|| self.covers(frame, place, part));
-        let is_later = |cover: &&Cover| (cover.batch, cover.index) > place;
-        without_covers(area, covers.iter().filter(is_later))
+        if area.area() < COSTLY {
+            self.visible.clear();
+            self.visible.push(area);
+            return;
+        }
+        self.ensure_covers(covers_ready, frame, first_batch, part);
+        without_covers_into(
+            area,
+            self.covers
+                .iter()
+                .filter(|cover| (cover.batch, cover.index) > place),
+            &mut self.visible,
+        );
     }
 
     /// The largest part of the shadow at `place` that one of `covers` hides. This is usually the
     /// card or the bubble that casts it.
     fn hidden(
         &mut self,
+        covers_ready: &mut bool,
         frame: &Frame<'_>,
-        covers: &mut Option<Vec<Cover>>,
+        first_batch: usize,
         place: (usize, usize),
-        shadow: &Shadow,
+        area: DamageRegion,
         part: DamageRegion,
     ) -> DamageRegion {
-        let area = covered(&shadow.bounds, &shadow.content_mask, part);
         if area.area() < COVERED {
             return DamageRegion::default();
         }
-        let covers = covers.get_or_insert_with(|| self.covers(frame, place, part));
-        covers
+        self.ensure_covers(covers_ready, frame, first_batch, part);
+        self.covers
             .iter()
             .filter(|cover| (cover.batch, cover.index) > place)
             .map(|cover| cover.inside.intersect(area))
             .filter(|hidden| !hidden.is_empty())
             .max_by_key(|hidden| hidden.area())
             .unwrap_or_default()
+    }
+
+    /// Collects later covers overlapping `batch_bounds` into `self.visible`. Returns `true` if a
+    /// single later cover hides all of `part`.
+    fn collect_batch_covers(
+        &mut self,
+        covers_ready: &mut bool,
+        frame: &Frame<'_>,
+        first_batch: usize,
+        batch_index: usize,
+        batch_bounds: DamageRegion,
+        part: DamageRegion,
+    ) -> bool {
+        self.ensure_covers(covers_ready, frame, first_batch, part);
+        self.visible.clear();
+        for cover in &self.covers {
+            if cover.batch <= batch_index {
+                continue;
+            }
+            if cover.inside.intersect(batch_bounds).is_empty() {
+                continue;
+            }
+            if cover.inside == part {
+                return true;
+            }
+            self.visible.push(cover.inside);
+        }
+        false
     }
 
     /// Draws a part of the rows of `region` that `canvas` has. `cover` hides everything behind it
@@ -622,22 +878,56 @@ impl Painter {
         part: DamageRegion,
         cover: Option<(usize, usize)>,
     ) {
+        let mut covers_ready = false;
+        let (first_batch, mut first) = cover.unwrap_or_default();
         if cover.is_none() {
-            for (_, row) in canvas.rows(part) {
-                row.fill(frame.background);
+            let has_cover = frame
+                .batches
+                .0
+                .get(first_batch)
+                .is_some_and(|batch| batch.has_opaque_cover || batch.has_later_cover);
+            if has_cover {
+                self.ensure_covers(&mut covers_ready, frame, first_batch, part);
+                without_covers_into(part, self.covers.iter(), &mut self.visible);
+                for &area in &self.visible {
+                    for (_, row) in canvas.rows(area) {
+                        blend::fill(row, frame.background);
+                    }
+                }
+            } else {
+                for (_, row) in canvas.rows(part) {
+                    blend::fill(row, frame.background);
+                }
             }
         }
-        let mut covers = None;
-        let (first_batch, mut first) = cover.unwrap_or_default();
         for (number, batch) in frame.batches.0.iter().enumerate().skip(first_batch) {
-            if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
+            if batch.bounds.intersect(part).is_empty() {
                 continue;
             }
             match batch.primitives {
                 Primitives::Shadows(shadows) => {
                     for (index, shadow) in shadows.iter().enumerate() {
-                        let place = (number, index);
-                        let hidden = self.hidden(frame, &mut covers, place, shadow, part);
+                        let area = covered(&shadow.bounds, &shadow.content_mask, part);
+                        if area.is_empty() {
+                            continue;
+                        }
+                        let hidden = if batch.has_later_cover {
+                            let place = (number, index);
+                            let hidden = self.hidden(
+                                &mut covers_ready,
+                                frame,
+                                first_batch,
+                                place,
+                                area,
+                                part,
+                            );
+                            if hidden == area {
+                                continue;
+                            }
+                            hidden
+                        } else {
+                            DamageRegion::default()
+                        };
                         self.shadows
                             .draw(shadow, hidden, &mut self.shapes, canvas, part);
                     }
@@ -646,25 +936,95 @@ impl Painter {
                 Primitives::Quads(quads) => {
                     let first = std::mem::take(&mut first);
                     for (index, quad) in quads.iter().enumerate().skip(first) {
-                        if quad.background.as_solid().is_none_or(|color| {
-                            let size = quad.bounds.size;
-                            color.a > 0.0
-                                && color.a < 1.0
-                                && size.width.as_f32() * size.height.as_f32() >= COSTLY as f32
-                        }) {
-                            let area = covered(&quad.bounds, &quad.content_mask, part);
+                        if batch.has_later_cover {
                             let place = (number, index);
-                            for area in self.visible(frame, &mut covers, place, area, part) {
-                                quad::draw(
-                                    quad,
-                                    &mut self.shapes,
-                                    &mut self.strips,
-                                    &mut self.ramps,
-                                    &mut canvas.limited(area),
-                                    region,
-                                );
+                            let area = covered(&quad.bounds, &quad.content_mask, part);
+                            if area.is_empty() {
+                                continue;
                             }
-                            continue;
+                            let solid_color = quad.background.as_solid();
+                            let split_candidate = solid_color.is_none_or(|color| {
+                                let threshold = if color.a >= 1.0 { HIDDEN } else { COSTLY };
+                                color.a > 0.0 && area.area() >= threshold
+                            });
+                            if split_candidate {
+                                self.compute_visible(
+                                    &mut covers_ready,
+                                    frame,
+                                    first_batch,
+                                    place,
+                                    area,
+                                    part,
+                                );
+                                if self.visible.is_empty() {
+                                    continue;
+                                }
+                                if quad.border_widths == Edges::default()
+                                    && quad.corner_radii == Corners::default()
+                                    && let Some(color) = solid_color
+                                {
+                                    let wash = Wash::new(blend::color(color));
+                                    if color.a >= 1.0
+                                        && (self.visible.len() > 6
+                                            || self
+                                                .visible
+                                                .iter()
+                                                .copied()
+                                                .map(DamageRegion::area)
+                                                .sum::<i64>()
+                                                * 2
+                                                > area.area())
+                                    {
+                                        for (_, row) in canvas.rows(area) {
+                                            wash.blend(row);
+                                        }
+                                    } else {
+                                        for &area in &self.visible {
+                                            for (_, row) in canvas.rows(area) {
+                                                wash.blend(row);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if solid_color.is_some_and(|color| color.a >= 1.0)
+                                    && (self.visible.len() > 4
+                                        || self
+                                            .visible
+                                            .iter()
+                                            .copied()
+                                            .map(DamageRegion::area)
+                                            .sum::<i64>()
+                                            * 3
+                                            > area.area() * 2)
+                                {
+                                    quad::draw(
+                                        quad,
+                                        &mut self.shapes,
+                                        &mut self.strips,
+                                        &mut self.ramps,
+                                        canvas,
+                                        region,
+                                    );
+                                    continue;
+                                }
+                                for i in 0..self.visible.len() {
+                                    let area = self.visible[i];
+                                    quad::draw(
+                                        quad,
+                                        &mut self.shapes,
+                                        &mut self.strips,
+                                        &mut self.ramps,
+                                        &mut canvas.limited(area),
+                                        region,
+                                    );
+                                }
+                                continue;
+                            }
+                            self.ensure_covers(&mut covers_ready, frame, first_batch, part);
+                            if self.is_completely_hidden(place, area) {
+                                continue;
+                            }
                         }
                         quad::draw(
                             quad,
@@ -677,38 +1037,123 @@ impl Painter {
                     }
                 }
                 Primitives::Paths(paths) => {
-                    for path in paths {
+                    if batch.has_later_cover {
+                        self.ensure_covers(&mut covers_ready, frame, first_batch, part);
+                    }
+                    for (index, path) in paths.iter().enumerate() {
+                        if batch.has_later_cover && !self.covers.is_empty() {
+                            let area = covered(&path.bounds(), &path.paint().content_mask, part);
+                            if area.is_empty() || self.is_completely_hidden((number, index), area) {
+                                continue;
+                            }
+                        }
                         self.paths
                             .draw(path, &mut self.strips, &mut self.ramps, canvas, region);
                     }
                 }
                 Primitives::Underlines(underlines) => {
-                    for underline in underlines {
+                    if batch.has_later_cover {
+                        self.ensure_covers(&mut covers_ready, frame, first_batch, part);
+                    }
+                    for (index, underline) in underlines.iter().enumerate() {
+                        if batch.has_later_cover && !self.covers.is_empty() {
+                            let area = covered(&underline.bounds, &underline.content_mask, part);
+                            if area.is_empty() || self.is_completely_hidden((number, index), area) {
+                                continue;
+                            }
+                        }
                         underline::draw(underline, canvas, part);
                     }
                 }
                 Primitives::MonochromeSprites(sprites) => {
-                    let glyphs = &mut self.glyphs;
-                    for sprite in sprites {
-                        glyphs.draw_monochrome(sprite, frame.tiles, canvas, part);
+                    if batch.has_later_cover {
+                        if self.collect_batch_covers(
+                            &mut covers_ready,
+                            frame,
+                            first_batch,
+                            number,
+                            batch.bounds,
+                            part,
+                        ) {
+                            continue;
+                        }
+                        self.glyphs.draw_monochrome_batch(
+                            sprites,
+                            frame.tiles,
+                            canvas,
+                            part,
+                            &self.visible,
+                        );
+                    } else {
+                        self.glyphs
+                            .draw_monochrome_batch(sprites, frame.tiles, canvas, part, &[]);
                     }
                 }
                 Primitives::SubpixelSprites(sprites) => {
-                    let glyphs = &mut self.glyphs;
-                    for sprite in sprites {
-                        glyphs.draw_subpixel(sprite, frame.is_bgr, frame.tiles, canvas, part);
+                    if batch.has_later_cover {
+                        if self.collect_batch_covers(
+                            &mut covers_ready,
+                            frame,
+                            first_batch,
+                            number,
+                            batch.bounds,
+                            part,
+                        ) {
+                            continue;
+                        }
+                        self.glyphs.draw_subpixel_batch(
+                            sprites,
+                            frame.is_bgr,
+                            frame.tiles,
+                            canvas,
+                            part,
+                            &self.visible,
+                        );
+                    } else {
+                        self.glyphs.draw_subpixel_batch(
+                            sprites,
+                            frame.is_bgr,
+                            frame.tiles,
+                            canvas,
+                            part,
+                            &[],
+                        );
                     }
                 }
                 Primitives::PolychromeSprites(sprites) => {
                     let first = std::mem::take(&mut first);
                     for (index, sprite) in sprites.iter().enumerate().skip(first) {
-                        if image::is_large(sprite, COSTLY) {
-                            let area = covered(&sprite.bounds, &sprite.content_mask, part);
+                        if batch.has_later_cover {
                             let place = (number, index);
-                            for area in self.visible(frame, &mut covers, place, area, part) {
-                                image::draw(sprite, frame.tiles, &mut self.shapes, canvas, area);
+                            let area = covered(&sprite.bounds, &sprite.content_mask, part);
+                            if area.is_empty() {
+                                continue;
                             }
-                            continue;
+                            if image::is_large(sprite, COSTLY) {
+                                self.compute_visible(
+                                    &mut covers_ready,
+                                    frame,
+                                    first_batch,
+                                    place,
+                                    area,
+                                    part,
+                                );
+                                for i in 0..self.visible.len() {
+                                    let area = self.visible[i];
+                                    image::draw(
+                                        sprite,
+                                        frame.tiles,
+                                        &mut self.shapes,
+                                        canvas,
+                                        area,
+                                    );
+                                }
+                                continue;
+                            }
+                            self.ensure_covers(&mut covers_ready, frame, first_batch, part);
+                            if self.is_completely_hidden(place, area) {
+                                continue;
+                            }
                         }
                         image::draw(sprite, frame.tiles, &mut self.shapes, canvas, part);
                     }
@@ -795,5 +1240,301 @@ mod tests {
         assert_eq!(threads(&[region(0, 500, 500)]), 1);
         assert_eq!(threads(&[region(0, 640, 480)]), all);
         assert_eq!(threads(&[region(0, 500, 500), region(500, 500, 500)]), all);
+    }
+
+    #[test]
+    fn without_covers_still_drops_completely_hidden_parts_at_most_parts() {
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 1000,
+        };
+        let mut covers = Vec::new();
+        for i in 0..30 {
+            let x = i * 32;
+            covers.push(Cover {
+                batch: 1,
+                index: i as usize,
+                inside: DamageRegion {
+                    left: x,
+                    top: 0,
+                    right: x + 28,
+                    bottom: 200,
+                },
+            });
+        }
+        // A later full-region cover must clear every remaining fragment even after hitting
+        // `MOST_PARTS`.
+        covers.push(Cover {
+            batch: 2,
+            index: 0,
+            inside: area,
+        });
+        let mut parts = Vec::new();
+        without_covers_into(area, covers.iter(), &mut parts);
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn layered_occlusion_and_band_splitting_match_unculled_reference() {
+        use crate::CpuRenderer;
+        use gpui::{
+            AtlasKey, Background, BorderStyle, ContentMask, DevicePixels, FontId, GlyphId, ImageId,
+            PlatformAtlas as _, Primitive, RenderGlyphParams, RenderImageParams,
+            TransformationMatrix, linear_color_stop, linear_gradient, point, rgba, size,
+        };
+        use std::borrow::Cow;
+
+        const W: usize = 640;
+        const H: usize = 400;
+        let full = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(W as f32), ScaledPixels(H as f32)),
+        );
+        let mask = ContentMask { bounds: full };
+
+        let mut renderer = CpuRenderer::default();
+        let glyph_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(7),
+                    glyph_id: GlyphId(1),
+                    font_size: gpui::px(14.0),
+                    subpixel_variant: gpui::Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        size(DevicePixels(8), DevicePixels(12)),
+                        Cow::Owned((0..96u8).map(|i| i.wrapping_mul(11)).collect()),
+                    )))
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let photo_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(77),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        size(DevicePixels(32), DevicePixels(32)),
+                        Cow::Owned([90u8, 140, 210, 255].repeat(32 * 32)),
+                    )))
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let mut scene = Scene::default();
+        // Root background + bordered sharp sidebar + opaque gradient chat pane.
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: full,
+            content_mask: mask,
+            background: Background::from(rgba(0x1111_11ff)),
+            ..Quad::default()
+        }));
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(200.0), ScaledPixels(H as f32)),
+            ),
+            content_mask: mask,
+            background: Background::from(rgba(0x1721_2bff)),
+            border_widths: Edges {
+                right: ScaledPixels(1.0),
+                ..Edges::default()
+            },
+            border_color: rgba(0x0e16_21aa).into(),
+            border_style: BorderStyle::Solid,
+            ..Quad::default()
+        }));
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(200.0), ScaledPixels(0.0)),
+                size(ScaledPixels(440.0), ScaledPixels(H as f32)),
+            ),
+            content_mask: mask,
+            background: linear_gradient(
+                135.0,
+                linear_color_stop(rgba(0x1a28_38ff), 0.0),
+                linear_color_stop(rgba(0x2840_58ff), 1.0),
+            ),
+            ..Quad::default()
+        }));
+
+        // Shadowed rounded bubbles, avatars, underlines, and glyphs underneath an overlay modal.
+        for i in 0..4 {
+            let y = 24.0 + i as f32 * 86.0;
+            let bubble = Bounds::new(
+                point(ScaledPixels(220.0), ScaledPixels(y)),
+                size(ScaledPixels(360.0), ScaledPixels(68.0)),
+            );
+            let radii = Corners::all(ScaledPixels(12.0));
+            scene.insert_primitive(Primitive::from(Shadow {
+                order: 0,
+                blur_radius: ScaledPixels(6.0),
+                bounds: bubble.dilate(ScaledPixels(14.0)),
+                corner_radii: radii,
+                content_mask: mask,
+                color: rgba(0x0000_0055).into(),
+                shape_bounds: bubble,
+                shape_corner_radii: radii,
+                inset: false.into(),
+                #[cfg(gpui_corner_curve)]
+                corner_curve: Default::default(),
+                pad: 0,
+            }));
+            scene.insert_primitive(Primitive::from(Quad {
+                bounds: bubble,
+                content_mask: mask,
+                background: Background::from(rgba(0x2b52_78ff)),
+                corner_radii: radii,
+                ..Quad::default()
+            }));
+            scene.insert_primitive(Primitive::from(PolychromeSprite {
+                order: 0,
+                #[cfg(gpui_corner_curve)]
+                corner_curve: Default::default(),
+                pad: 0,
+                tile: photo_tile,
+                grayscale: false.into(),
+                opacity: 1.0,
+                bounds: Bounds::new(
+                    point(ScaledPixels(16.0), ScaledPixels(y)),
+                    size(ScaledPixels(32.0), ScaledPixels(32.0)),
+                ),
+                content_mask: mask,
+                corner_radii: Corners::all(ScaledPixels(16.0)),
+            }));
+            scene.insert_primitive(Primitive::from(Underline {
+                order: 0,
+                wave_thickness: ScaledPixels(1.5),
+                bounds: Bounds::new(
+                    point(ScaledPixels(236.0), ScaledPixels(y + 42.0)),
+                    size(ScaledPixels(240.0), ScaledPixels(2.0)),
+                ),
+                content_mask: mask,
+                color: rgba(0x6ab2_f2ff).into(),
+                thickness: ScaledPixels(1.5),
+                wavy: false.into(),
+            }));
+            for g in 0..24 {
+                scene.insert_primitive(Primitive::from(MonochromeSprite {
+                    order: 0,
+                    animation: Default::default(),
+                    tile: glyph_tile,
+                    bounds: Bounds::new(
+                        point(
+                            ScaledPixels(232.0 + g as f32 * 10.0),
+                            ScaledPixels(y + 18.0),
+                        ),
+                        size(ScaledPixels(8.0), ScaledPixels(12.0)),
+                    ),
+                    content_mask: mask,
+                    color: rgba(0xf0f4_f8ff).into(),
+                    transformation: TransformationMatrix::unit(),
+                }));
+            }
+        }
+
+        // Translucent dim scrim + large rounded bordered opaque modal (>50% of middle bands)
+        // + modal text on top.
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: full,
+            content_mask: mask,
+            background: Background::from(rgba(0x0000_0070)),
+            ..Quad::default()
+        }));
+        let modal = Bounds::new(
+            point(ScaledPixels(100.0), ScaledPixels(50.0)),
+            size(ScaledPixels(440.0), ScaledPixels(300.0)),
+        );
+        scene.insert_primitive(Primitive::from(Quad {
+            bounds: modal,
+            content_mask: mask,
+            background: Background::from(rgba(0x1c27_33ff)),
+            corner_radii: Corners::all(ScaledPixels(12.0)),
+            border_widths: Edges::all(ScaledPixels(1.5)),
+            border_color: rgba(0x3a4d_63aa).into(),
+            border_style: BorderStyle::Solid,
+            ..Quad::default()
+        }));
+        for g in 0..20 {
+            scene.insert_primitive(Primitive::from(MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: glyph_tile,
+                bounds: Bounds::new(
+                    point(ScaledPixels(130.0 + g as f32 * 12.0), ScaledPixels(120.0)),
+                    size(ScaledPixels(8.0), ScaledPixels(12.0)),
+                ),
+                content_mask: mask,
+                color: rgba(0xffff_ffff).into(),
+                transformation: TransformationMatrix::unit(),
+            }));
+        }
+        scene.finish();
+
+        // Check `last_opaque_cover` matches bordered sharp sidebar directly.
+        let batches = Batches::new(&scene);
+        assert_eq!(
+            batches.last_opaque_cover(DamageRegion {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 64,
+            }),
+            Some((0, 1))
+        );
+
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        // Narrow 2-row strips have area 1280 < COVERED (2048), so all occlusion & band-splitting
+        // paths are bypassed, giving an independent unculled reference.
+        let mut reference = vec![0u32; W * H];
+        renderer.draw_regions(
+            &scene,
+            Canvas::new(&mut reference, W, H),
+            &[whole],
+            Plan {
+                threads: 1,
+                rows: 2,
+            },
+        );
+
+        for plan in [
+            Plan {
+                threads: 1,
+                rows: usize::MAX,
+            },
+            Plan {
+                threads: 1,
+                rows: 64,
+            },
+            Plan {
+                threads: 4,
+                rows: 64,
+            },
+        ] {
+            let mut actual = vec![0u32; W * H];
+            renderer.draw_regions(&scene, Canvas::new(&mut actual, W, H), &[whole], plan);
+            assert!(
+                actual == reference,
+                "rendered pixels differed from unculled reference under {plan:?}"
+            );
+        }
     }
 }

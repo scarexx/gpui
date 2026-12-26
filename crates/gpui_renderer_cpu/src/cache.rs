@@ -17,6 +17,11 @@ impl<T, const KEY: usize, const SLOTS: usize> Default for Cache<T, KEY, SLOTS> {
 
 impl<T, const KEY: usize, const SLOTS: usize> Cache<T, KEY, SLOTS> {
     pub(crate) fn get(&mut self, key: Key<KEY>, compute: impl FnOnce() -> T) -> &T {
+        let slot = self.get_slot(key, compute);
+        self.slot(slot)
+    }
+
+    pub(crate) fn get_slot(&mut self, key: Key<KEY>, compute: impl FnOnce() -> T) -> usize {
         let hash = key.iter().fold(0, |hash: u32, bits| {
             (hash.rotate_left(5) ^ bits).wrapping_mul(0x9e37_79b9)
         });
@@ -32,7 +37,12 @@ impl<T, const KEY: usize, const SLOTS: usize> Cache<T, KEY, SLOTS> {
             }
             self.slots[base].take_if(|(slot_key, _)| *slot_key != key);
         }
-        let (_, value) = self.slots[base].get_or_insert_with(|| (key, compute()));
-        value
+        self.slots[base].get_or_insert_with(|| (key, compute()));
+        base
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot(&self, index: usize) -> &T {
+        &self.slots[index].as_ref().expect("cache slot populated").1
     }
 }

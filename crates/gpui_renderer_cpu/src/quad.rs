@@ -53,21 +53,73 @@ pub(crate) fn draw(
     }
 }
 
-/// The part of `region` where nothing behind the box shows, without its edges and corners.
+/// Whether a quad has an opaque background (solid or linear gradient).
+fn opaque_background(quad: &Quad) -> Option<bool> {
+    match quad.background.kind() {
+        BackgroundKind::Solid(color) if color.a >= 1.0 => Some(true),
+        BackgroundKind::LinearGradient { stops, .. }
+            if stops.iter().all(|stop| stop.color.a >= 1.0) =>
+        {
+            Some(false)
+        }
+        BackgroundKind::Solid(_)
+        | BackgroundKind::LinearGradient { .. }
+        | BackgroundKind::PatternSlash { .. }
+        | BackgroundKind::Checkerboard { .. } => None,
+    }
+}
+
+/// The part of `region` where a sharp-cornered opaque quad overwrites every pixel completely.
+fn sharp_opaque_part(quad: &Quad, is_solid: bool, area: DamageRegion) -> DamageRegion {
+    if is_solid && quad.border_widths == Edges::default() {
+        // `draw` fills every pixel of `covered` directly with `Wash::Opaque`.
+        return area;
+    }
+    let Bounds { origin, size } = &quad.bounds;
+    let left = origin.x.as_f32();
+    let top = origin.y.as_f32();
+    // Sharp corners without the solid-unbordered fast path have `whole == 1.0` wherever the
+    // pixel center is at least 0.5 inside every edge (`ceil(left)..floor(right)`).
+    let inside = DamageRegion {
+        left: ceil(left),
+        top: ceil(top),
+        right: floor(left + size.width.as_f32()),
+        bottom: floor(top + size.height.as_f32()),
+    };
+    area.intersect(inside)
+}
+
+/// Whether `quad` overwrites every pixel of `area` completely, independent of what is behind it.
+pub(crate) fn covers_opaquely(quad: &Quad, area: DamageRegion) -> bool {
+    if area.is_empty() || quad.corner_radii != Corners::default() {
+        return false;
+    }
+    if quad.border_widths != Edges::default() && !quad.border_color.a.is_finite() {
+        return false;
+    }
+    let Some(is_solid) = opaque_background(quad) else {
+        return false;
+    };
+    let covered_area = covered(&quad.bounds, &quad.content_mask, area);
+    covered_area == area && sharp_opaque_part(quad, is_solid, covered_area) == area
+}
+
+/// The part of `region` where nothing behind the box shows, without soft edges or corners.
 pub(crate) fn opaque_part(quad: &Quad, region: DamageRegion) -> Option<DamageRegion> {
     let Bounds { origin, size } = &quad.bounds;
     if size.width.as_f32() * size.height.as_f32() < COVERED as f32 {
         return None;
     }
-    let is_opaque = match quad.background.kind() {
-        BackgroundKind::Solid(color) => color.a >= 1.0,
-        BackgroundKind::LinearGradient { stops, .. } => {
-            stops.iter().all(|stop| stop.color.a >= 1.0)
-        }
-        BackgroundKind::PatternSlash { .. } | BackgroundKind::Checkerboard { .. } => false,
-    };
-    if !is_opaque {
+    if quad.border_widths != Edges::default() && !quad.border_color.a.is_finite() {
         return None;
+    }
+    let is_solid = opaque_background(quad)?;
+    let area = covered(&quad.bounds, &quad.content_mask, region);
+    if area.is_empty() {
+        return Some(area);
+    }
+    if quad.corner_radii == Corners::default() {
+        return Some(sharp_opaque_part(quad, is_solid, area));
     }
     let radii = quad.corner_radii.map(|radius| radius.as_f32());
     let radius = (radii.top_left.max(radii.top_right))
@@ -85,7 +137,7 @@ pub(crate) fn opaque_part(quad: &Quad, region: DamageRegion) -> Option<DamageReg
         right: floor(origin.x.as_f32() + size.width.as_f32() - edge),
         bottom: floor(origin.y.as_f32() + size.height.as_f32() - edge),
     };
-    Some(covered(&quad.bounds, &quad.content_mask, region).intersect(inside))
+    Some(area.intersect(inside))
 }
 
 /// A box with a border.
@@ -547,5 +599,203 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn opaque_part_and_covers_opaquely_are_exact_and_never_over_cull() {
+        const SIDE: usize = 160;
+        let region = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        let bounds = Bounds::new(
+            point(ScaledPixels(10.25), ScaledPixels(12.75)),
+            size(ScaledPixels(100.5), ScaledPixels(80.5)),
+        );
+        let mask = gpui::ContentMask { bounds };
+        let gradient = gpui::linear_gradient(
+            45.0,
+            gpui::linear_color_stop(rgba(0x2244_66ff), 0.0),
+            gpui::linear_color_stop(rgba(0x88aa_ccff), 1.0),
+        );
+
+        let verify_opaque_pixels = |quad: &Quad, opaque: DamageRegion| {
+            let mut shapes = Shapes::default();
+            let mut over_black = vec![0x0000_0000u32; SIDE * SIDE];
+            let mut over_white = vec![0xffff_ffffu32; SIDE * SIDE];
+            for pixels in [&mut over_black, &mut over_white] {
+                draw(
+                    quad,
+                    &mut shapes,
+                    &mut Strips::default(),
+                    &mut Ramps::default(),
+                    &mut Canvas::new(pixels, SIDE, SIDE),
+                    region,
+                );
+            }
+            assert!(!opaque.is_empty());
+            for y in opaque.top..opaque.bottom {
+                for x in opaque.left..opaque.right {
+                    let idx = y as usize * SIDE + x as usize;
+                    assert_eq!(
+                        over_black[idx], over_white[idx],
+                        "pixel ({x}, {y}) inside opaque_part {opaque:?} depended on background"
+                    );
+                }
+            }
+        };
+
+        // Sharp unbordered opaque solid quad covers every pixel of `covered`.
+        let sharp_solid = Quad {
+            bounds,
+            content_mask: mask,
+            background: Background::from(rgba(0x1122_33ff)),
+            ..Quad::default()
+        };
+        let cov = covered(&bounds, &mask, region);
+        assert_eq!(opaque_part(&sharp_solid, region), Some(cov));
+        assert!(covers_opaquely(&sharp_solid, cov));
+        verify_opaque_pixels(&sharp_solid, cov);
+
+        // Sharp bordered opaque quads (solid, translucent border, dashed border, single-side
+        // divider) cover `ceil(left)..floor(right)` x `ceil(top)..floor(bottom)` completely.
+        let expected_inner = DamageRegion {
+            left: 11,
+            top: 13,
+            right: 110,
+            bottom: 93,
+        };
+        for (border_widths, border_color, border_style, background) in [
+            (
+                Edges::all(ScaledPixels(2.0)),
+                rgba(0xff00_00ff).into(),
+                BorderStyle::Solid,
+                Background::from(rgba(0x1122_33ff)),
+            ),
+            (
+                Edges::all(ScaledPixels(3.0)),
+                rgba(0xff00_0066).into(),
+                BorderStyle::Solid,
+                Background::from(rgba(0x1122_33ff)),
+            ),
+            (
+                Edges::all(ScaledPixels(3.0)),
+                rgba(0x00ff_00aa).into(),
+                BorderStyle::Dashed,
+                Background::from(rgba(0x1122_33ff)),
+            ),
+            (
+                Edges {
+                    right: ScaledPixels(1.0),
+                    ..Edges::default()
+                },
+                rgba(0x0e16_21ff).into(),
+                BorderStyle::Solid,
+                gradient,
+            ),
+        ] {
+            let quad = Quad {
+                bounds,
+                content_mask: mask,
+                background,
+                border_widths,
+                border_color,
+                border_style,
+                ..Quad::default()
+            };
+            assert_eq!(opaque_part(&quad, region), Some(expected_inner));
+            assert!(covers_opaquely(&quad, expected_inner));
+            assert!(!covers_opaquely(&quad, cov));
+            verify_opaque_pixels(&quad, expected_inner);
+        }
+
+        // Integer-aligned bordered sidebar panel covers its exact bounds with zero slivers.
+        let sidebar_bounds = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(64.0), ScaledPixels(120.0)),
+        );
+        let sidebar_region = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 120,
+        };
+        let sidebar = Quad {
+            bounds: sidebar_bounds,
+            content_mask: gpui::ContentMask {
+                bounds: sidebar_bounds,
+            },
+            background: Background::from(rgba(0x1721_2bff)),
+            border_widths: Edges {
+                right: ScaledPixels(1.0),
+                ..Edges::default()
+            },
+            border_color: rgba(0x0e16_2180).into(),
+            ..Quad::default()
+        };
+        assert_eq!(opaque_part(&sidebar, region), Some(sidebar_region));
+        assert!(covers_opaquely(&sidebar, sidebar_region));
+        verify_opaque_pixels(&sidebar, sidebar_region);
+
+        // Rounded and negative-radius quads stay conservative and never over-cull.
+        for radius in [12.0, -8.0] {
+            let quad = Quad {
+                bounds,
+                content_mask: mask,
+                background: Background::from(rgba(0x1122_33ff)),
+                corner_radii: Corners::all(ScaledPixels(radius)),
+                ..Quad::default()
+            };
+            let opaque = opaque_part(&quad, region).expect("large opaque rounded quad");
+            assert!(!covers_opaquely(&quad, opaque));
+            verify_opaque_pixels(&quad, opaque);
+        }
+
+        // Non-opaque, patterned, and small quads return None / false.
+        let translucent = Quad {
+            bounds,
+            content_mask: mask,
+            background: Background::from(rgba(0x1122_33fe)),
+            ..Quad::default()
+        };
+        assert_eq!(opaque_part(&translucent, region), None);
+        assert!(!covers_opaquely(&translucent, expected_inner));
+
+        let pattern = Quad {
+            bounds,
+            content_mask: mask,
+            background: gpui::pattern_slash(rgba(0xffff_ffff), 2.0, 2.0),
+            ..Quad::default()
+        };
+        assert_eq!(opaque_part(&pattern, region), None);
+        assert!(!covers_opaquely(&pattern, expected_inner));
+
+        let small_bounds = Bounds::new(
+            point(ScaledPixels(10.0), ScaledPixels(10.0)),
+            size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        );
+        let small_area = DamageRegion {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 20,
+        };
+        let small = Quad {
+            bounds: small_bounds,
+            content_mask: gpui::ContentMask {
+                bounds: small_bounds,
+            },
+            background: Background::from(rgba(0x1122_33ff)),
+            ..Quad::default()
+        };
+        assert_eq!(opaque_part(&small, region), None);
+        assert!(covers_opaquely(&small, small_area));
+        let clipped_small = Quad {
+            content_mask: mask,
+            ..small
+        };
+        assert!(!covers_opaquely(&clipped_small, small_area));
     }
 }

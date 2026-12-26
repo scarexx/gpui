@@ -3,8 +3,10 @@
 use std::ops::Range;
 
 use crate::DamageRegion;
+#[cfg(test)]
+use gpui::ContentMask;
 use gpui::{
-    Bounds, ContentMask, GlyphCorrection, Hsla, MonochromeSprite, ScaledPixels, SubpixelSprite,
+    Bounds, GlyphCorrection, Hsla, MonochromeSprite, ScaledPixels, SubpixelSprite,
     TransformationMatrix,
 };
 
@@ -20,7 +22,7 @@ use crate::{
 /// Draws glyphs, and remembers how to correct them for the latest colors.
 pub(crate) struct Glyphs {
     correction: GlyphCorrection,
-    inks: Cache<Ink, 5, 64>,
+    inks: Cache<Ink, 5, 128>,
     /// Memory for sprites that don't show their tile as it is.
     coverage: Vec<u8>,
     subpixel_coverage: Vec<u32>,
@@ -46,81 +48,136 @@ impl Default for Glyphs {
 }
 
 impl Glyphs {
-    pub(crate) fn draw_monochrome(
+    #[inline(never)]
+    pub(crate) fn draw_monochrome_batch(
         &mut self,
-        sprite: &MonochromeSprite,
+        sprites: &[MonochromeSprite],
         tiles: Tiles<'_>,
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
+        hidden: &[DamageRegion],
     ) {
-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
-            return;
-        }
-        let Some(tile) = tiles.monochrome(&sprite.tile) else {
-            return;
-        };
+        let mut last_color: Option<[u32; 4]> = None;
+        let mut last_slot = 0;
+        let stride = canvas.stride();
         let mut buffer = std::mem::take(&mut self.coverage);
-        if let Some((area, tile)) = place(
-            tile,
-            &sprite.bounds,
-            &sprite.content_mask,
-            &sprite.transformation,
-            region,
-            &mut buffer,
-        ) {
-            let ink = ink(&mut self.inks, sprite.color, false, &self.correction);
-            let stride = canvas.stride();
-            let pixels = canvas.pixels_from(area.left, area.top);
-            with_whole_blocks(pixels, stride, &tile, |pixels| {
-                ink.blend_monochrome(pixels, stride, tile);
-            });
+        for sprite in sprites {
+            if sprite.color.a <= 0.0 {
+                continue;
+            }
+            let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
+            if !bounds_reaches(&transformed, region) {
+                continue;
+            }
+            let area = covered(&transformed, &sprite.content_mask, region);
+            if area.is_empty()
+                || (!hidden.is_empty() && hidden.iter().any(|cover| cover.intersect(area) == area))
+            {
+                continue;
+            }
+            let Some(tile) = tiles.monochrome(&sprite.tile) else {
+                continue;
+            };
+            if let Some(tile) = place_area(
+                tile,
+                &sprite.bounds,
+                &transformed,
+                &sprite.transformation,
+                area,
+                &mut buffer,
+            ) {
+                let color_bits = color_key(sprite.color);
+                let slot = if last_color == Some(color_bits) {
+                    last_slot
+                } else {
+                    let slot = ink_slot(&mut self.inks, sprite.color, false, &self.correction);
+                    last_color = Some(color_bits);
+                    last_slot = slot;
+                    slot
+                };
+                let ink = self.inks.slot(slot);
+                let pixels = canvas.pixels_from(area.left, area.top);
+                with_whole_blocks(pixels, stride, &tile, |pixels, stride| {
+                    ink.blend_monochrome(pixels, stride, tile);
+                });
+            }
         }
         self.coverage = buffer;
     }
 
-    pub(crate) fn draw_subpixel(
+    #[inline(never)]
+    pub(crate) fn draw_subpixel_batch(
         &mut self,
-        sprite: &SubpixelSprite,
+        sprites: &[SubpixelSprite],
         is_bgr: bool,
         tiles: Tiles<'_>,
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
+        hidden: &[DamageRegion],
     ) {
-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
-            return;
-        }
-        let Some(tile) = tiles.subpixel(&sprite.tile) else {
-            return;
-        };
+        let mut last_color: Option<[u32; 4]> = None;
+        let mut last_slot = 0;
+        let stride = canvas.stride();
         let mut buffer = std::mem::take(&mut self.subpixel_coverage);
-        if let Some((area, tile)) = place(
-            tile,
-            &sprite.bounds,
-            &sprite.content_mask,
-            &sprite.transformation,
-            region,
-            &mut buffer,
-        ) {
-            let ink = ink(&mut self.inks, sprite.color, true, &self.correction);
-            let stride = canvas.stride();
-            let pixels = canvas.pixels_from(area.left, area.top);
-            with_whole_blocks(pixels, stride, &tile, |pixels| {
-                ink.blend_subpixel(pixels, stride, tile, is_bgr);
-            });
+        for sprite in sprites {
+            if sprite.color.a <= 0.0 {
+                continue;
+            }
+            let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
+            if !bounds_reaches(&transformed, region) {
+                continue;
+            }
+            let area = covered(&transformed, &sprite.content_mask, region);
+            if area.is_empty()
+                || (!hidden.is_empty() && hidden.iter().any(|cover| cover.intersect(area) == area))
+            {
+                continue;
+            }
+            let Some(tile) = tiles.subpixel(&sprite.tile) else {
+                continue;
+            };
+            if let Some(tile) = place_area(
+                tile,
+                &sprite.bounds,
+                &transformed,
+                &sprite.transformation,
+                area,
+                &mut buffer,
+            ) {
+                let color_bits = color_key(sprite.color);
+                let slot = if last_color == Some(color_bits) {
+                    last_slot
+                } else {
+                    let slot = ink_slot(&mut self.inks, sprite.color, true, &self.correction);
+                    last_color = Some(color_bits);
+                    last_slot = slot;
+                    slot
+                };
+                let ink = self.inks.slot(slot);
+                let pixels = canvas.pixels_from(area.left, area.top);
+                with_whole_blocks(pixels, stride, &tile, |pixels, stride| {
+                    ink.blend_subpixel(pixels, stride, tile, is_bgr);
+                });
+            }
         }
         self.subpixel_coverage = buffer;
     }
 }
 
-fn ink<'a>(
-    inks: &'a mut Cache<Ink, 5, 64>,
+#[inline(always)]
+fn color_key(color: Hsla) -> [u32; 4] {
+    let Hsla { h, s, l, a } = color;
+    [h, s, l, a].map(f32::to_bits)
+}
+
+fn ink_slot(
+    inks: &mut Cache<Ink, 5, 128>,
     color: Hsla,
     is_subpixel: bool,
     correction: &GlyphCorrection,
-) -> &'a Ink {
-    let Hsla { h, s, l, a } = color;
-    let [h, s, l, a] = [h, s, l, a].map(f32::to_bits);
-    inks.get([u32::from(is_subpixel), h, s, l, a], || {
+) -> usize {
+    let [h, s, l, a] = color_key(color);
+    inks.get_slot([u32::from(is_subpixel), h, s, l, a], || {
         Ink::new(blend::color(color), is_subpixel, correction)
     })
 }
@@ -201,47 +258,80 @@ fn for_each_block<T: Texel>(
     mut pixels: &mut [u32],
     stride: usize,
     tile: Tile<'_, T>,
-    blend: impl Fn(&mut [u32; BLOCK], &[T; BLOCK]),
+    mut blend: impl FnMut(&mut [u32; BLOCK], &[T; BLOCK]),
 ) {
     debug_assert!(tile.is_padded);
     let width = tile.width.next_multiple_of(BLOCK);
     let mut texels = tile.texels;
     for _ in 0..tile.height {
         let blocks = texels[..width].as_chunks().0;
-        for (pixels, texels) in pixels[..width].as_chunks_mut().0.iter_mut().zip(blocks) {
-            blend(pixels, texels);
+        for (dst, src) in pixels[..width].as_chunks_mut().0.iter_mut().zip(blocks) {
+            blend(dst, src);
         }
         texels = texels.get(tile.stride..).unwrap_or_default();
         pixels = pixels.get_mut(stride..).unwrap_or_default();
     }
 }
 
-/// Calls `blend` with pixels that go on long enough for a tile in whole blocks. In the bottom
-/// right corner of the canvas, that takes a copy.
+/// Calls `blend` with pixels that go on long enough for a tile in whole blocks, with a row stride
+/// of at least one block-aligned tile width. Near the bottom-right corner of the canvas (or on a
+/// canvas narrower than one block), that takes a temporary copy.
 fn with_whole_blocks<T>(
     pixels: &mut [u32],
     stride: usize,
     tile: &Tile<'_, T>,
-    blend: impl FnOnce(&mut [u32]),
+    blend: impl FnOnce(&mut [u32], usize),
 ) {
-    let length = (tile.height - 1) * stride + tile.width.next_multiple_of(BLOCK);
-    if length <= pixels.len() {
-        return blend(pixels);
+    let width = tile.width.next_multiple_of(BLOCK);
+    let length = (tile.height - 1) * stride + width;
+    if stride >= width && length <= pixels.len() {
+        return blend(pixels, stride);
     }
-    let mut copy = pixels.to_vec();
-    copy.resize(length, 0);
-    blend(&mut copy);
-    pixels.copy_from_slice(&copy[..pixels.len()]);
+    if stride >= width {
+        let mut copy = pixels.to_vec();
+        copy.resize(length, 0);
+        blend(&mut copy, stride);
+        pixels.copy_from_slice(&copy[..pixels.len()]);
+        return;
+    }
+    let mut copy = vec![0; tile.height * width];
+    for row in 0..tile.height {
+        let src_start = row * stride;
+        let available = pixels.len().saturating_sub(src_start).min(tile.width);
+        copy[row * width..row * width + available]
+            .copy_from_slice(&pixels[src_start..src_start + available]);
+    }
+    blend(&mut copy, width);
+    for row in 0..tile.height {
+        let dst_start = row * stride;
+        let available = pixels.len().saturating_sub(dst_start).min(tile.width);
+        pixels[dst_start..dst_start + available]
+            .copy_from_slice(&copy[row * width..row * width + available]);
+    }
 }
 
-/// Whether a sprite can cover a pixel of `region`. Of a frame that changed in a few places, most
-/// can't, so this comes before anything that takes longer.
-fn reaches(
-    bounds: &Bounds<ScaledPixels>,
+/// Transforms `bounds` by `transformation`, bypassing matrix math for the common unit transform.
+#[inline(always)]
+pub(crate) fn transformed_bounds(
     transformation: &TransformationMatrix,
-    region: DamageRegion,
-) -> bool {
-    let Bounds { origin, size } = transformation.transform_bounds(*bounds);
+    bounds: Bounds<ScaledPixels>,
+) -> Bounds<ScaledPixels> {
+    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    let [x, y] = transformation.translation;
+    // All six at once, which takes less than a comparison and a jump for each.
+    const ONE: u32 = 1.0f32.to_bits();
+    let differs = (xx.to_bits() ^ ONE) | (yy.to_bits() ^ ONE);
+    if differs | xy.to_bits() | yx.to_bits() | x.to_bits() | y.to_bits() == 0 {
+        bounds
+    } else {
+        transformation.transform_bounds(bounds)
+    }
+}
+
+/// Whether transformed `bounds` can cover a pixel of `region`.
+#[inline(always)]
+fn bounds_reaches(bounds: &Bounds<ScaledPixels>, region: DamageRegion) -> bool {
+    let Bounds { origin, size } = *bounds;
     let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
     left <= region.right as f32
         && top <= region.bottom as f32
@@ -263,6 +353,7 @@ impl GlyphTexel for u32 {
 }
 
 /// Finds out which pixels a sprite covers, and makes a tile with their coverage.
+#[cfg(test)]
 fn place<'a, T: GlyphTexel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
@@ -271,15 +362,27 @@ fn place<'a, T: GlyphTexel>(
     region: DamageRegion,
     buffer: &'a mut Vec<T>,
 ) -> Option<(DamageRegion, Tile<'a, T>)> {
-    let transformed = transformation.transform_bounds(*bounds);
+    let transformed = transformed_bounds(transformation, *bounds);
     let area = covered(&transformed, mask, region);
     if area.is_empty() {
         return None;
     }
+    let placed = place_area(tile, bounds, &transformed, transformation, area, buffer)?;
+    Some((area, placed))
+}
+
+/// Makes a tile covering the non-empty `area` for a sprite with already-transformed bounds.
+fn place_area<'a, T: GlyphTexel>(
+    tile: Tile<'a, T>,
+    bounds: &Bounds<ScaledPixels>,
+    transformed: &Bounds<ScaledPixels>,
+    transformation: &TransformationMatrix,
+    area: DamageRegion,
+    buffer: &'a mut Vec<T>,
+) -> Option<Tile<'a, T>> {
     let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
     if xy != 0.0 || yx != 0.0 {
-        let tile = rotate(tile, bounds, transformation, area, buffer)?;
-        return Some((area, tile));
+        return rotate(tile, bounds, transformation, area, buffer);
     }
     let origin = transformed.origin.map(|position| position.as_f32());
     let size = transformed.size.map(|length| length.as_f32());
@@ -298,16 +401,14 @@ fn place<'a, T: GlyphTexel>(
         (range.start - start as i32) as usize..(range.end - start as i32) as usize
     };
     if shrinks_by(1) {
-        let part = tile.part(from(origin.x, &columns), from(origin.y, &rows), buffer);
-        return Some((area, part));
+        return Some(tile.part(from(origin.x, &columns), from(origin.y, &rows), buffer));
     }
     // GPUI rasterizes icons at twice their size.
     if shrinks_by(2) {
         let (columns, rows) = (from(origin.x, &columns), from(origin.y, &rows));
-        let part = Tile::build(buffer, columns.len(), rows.len(), |y, row| {
+        return Some(Tile::build(buffer, columns.len(), rows.len(), |y, row| {
             tile.halve_row(columns.clone(), rows.start + y, row);
-        });
-        return Some((area, part));
+        }));
     }
     // A mirrored sprite starts at its right or bottom edge.
     let along = |scale: f32, start: f32, length: f32| {
@@ -325,9 +426,13 @@ fn place<'a, T: GlyphTexel>(
             let pixel = area.top + offset as i32;
             let y = Position::new((pixel as f32 + 0.5 - top) / height, tile.height);
             let part = |index: u32| &tile.row(index as usize)[start..start + across];
-            T::mix_rows(row, part(y.first), part(y.second), y.weight);
+            if y.weight == 0 || y.first == y.second {
+                row.copy_from_slice(part(y.first));
+            } else {
+                T::mix_rows(row, part(y.first), part(y.second), y.weight);
+            }
         });
-        return Some((area, scaled));
+        return Some(scaled);
     }
     if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
         if T::FAST_UNIFORM_COLUMNS
@@ -336,7 +441,7 @@ fn place<'a, T: GlyphTexel>(
             let scaled = Tile::build(buffer, across, down, |y, row| {
                 columns.mix_row(row, tile.row(start + y));
             });
-            return Some((area, scaled));
+            return Some(scaled);
         }
         let columns = Columns::new(
             Position::along(columns, left, width, tile.width),
@@ -345,15 +450,15 @@ fn place<'a, T: GlyphTexel>(
         let scaled = Tile::build(buffer, across, down, |y, row| {
             T::mix_columns(row, tile.row(start + y), &columns);
         });
-        return Some((area, scaled));
+        return Some(scaled);
     }
     let columns = Position::along(columns, left, width, tile.width);
     let mut scaler = Scaler::new(columns, tile.width);
-    let rows = Position::along(rows, top, height, tile.height).collect::<Vec<_>>();
-    let scaled = Tile::build(buffer, across, down, |y, row| {
-        scaler.sample_row(&tile, rows[y], row);
+    let mut rows = Position::along(rows, top, height, tile.height);
+    let scaled = Tile::build(buffer, across, down, |_, row| {
+        scaler.sample_row(&tile, rows.next().unwrap_or_default(), row);
     });
-    Some((area, scaled))
+    Some(scaled)
 }
 
 /// A horizontally shifted glyph with uniform sampling weights except at the edges.
@@ -734,5 +839,226 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glyph_batches_handle_color_changes_hidden_covers_and_narrow_canvas() {
+        use crate::CpuAtlas;
+        use gpui::{
+            AtlasKey, DevicePixels, FontId, GlyphId, PlatformAtlas as _, RenderGlyphParams,
+        };
+        use std::borrow::Cow;
+
+        let atlas = CpuAtlas::default();
+        let mono_tile = atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(1),
+                    glyph_id: GlyphId(1),
+                    font_size: gpui::px(14.0),
+                    subpixel_variant: gpui::Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        size(DevicePixels(6), DevicePixels(6)),
+                        Cow::Owned(
+                            (0..36u8)
+                                .map(|i| i.wrapping_mul(7).wrapping_add(15))
+                                .collect(),
+                        ),
+                    )))
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let region = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 20,
+        };
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(40.0), ScaledPixels(20.0)),
+            ),
+        };
+        let color_a: Hsla = gpui::rgba(0xe0e8_f0ff).into();
+        let color_b: Hsla = gpui::rgba(0x6ab2_f2ff).into();
+        let transparent: Hsla = gpui::rgba(0xffff_ff00).into();
+        let sprites = vec![
+            MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: mono_tile,
+                bounds: Bounds::new(
+                    point(ScaledPixels(2.0), ScaledPixels(2.0)),
+                    size(ScaledPixels(6.0), ScaledPixels(6.0)),
+                ),
+                content_mask: mask,
+                color: color_a,
+                transformation: TransformationMatrix::unit(),
+            },
+            MonochromeSprite {
+                order: 1,
+                animation: Default::default(),
+                tile: mono_tile,
+                bounds: Bounds::new(
+                    point(ScaledPixels(12.0), ScaledPixels(2.0)),
+                    size(ScaledPixels(6.0), ScaledPixels(6.0)),
+                ),
+                content_mask: mask,
+                color: color_a,
+                transformation: TransformationMatrix::unit(),
+            },
+            MonochromeSprite {
+                order: 2,
+                animation: Default::default(),
+                tile: mono_tile,
+                bounds: Bounds::new(
+                    point(ScaledPixels(20.0), ScaledPixels(2.5)),
+                    size(ScaledPixels(6.0), ScaledPixels(6.0)),
+                ),
+                content_mask: mask,
+                color: color_b,
+                transformation: TransformationMatrix::unit(),
+            },
+            MonochromeSprite {
+                order: 3,
+                animation: Default::default(),
+                tile: mono_tile,
+                bounds: Bounds::new(
+                    point(ScaledPixels(28.0), ScaledPixels(2.0)),
+                    size(ScaledPixels(6.0), ScaledPixels(6.0)),
+                ),
+                content_mask: mask,
+                color: transparent,
+                transformation: TransformationMatrix::unit(),
+            },
+        ];
+
+        // Batch rendering matches single-sprite rendering bit-for-bit across color changes.
+        let mut batched = vec![0xff10_2030u32; 40 * 20];
+        let mut single = batched.clone();
+        atlas.with_tiles(40 * 20, |tiles| {
+            let mut glyphs = Glyphs::default();
+            glyphs.draw_monochrome_batch(
+                &sprites,
+                tiles,
+                &mut Canvas::new(&mut batched, 40, 20),
+                region,
+                &[],
+            );
+            let mut glyphs_single = Glyphs::default();
+            for sprite in &sprites {
+                glyphs_single.draw_monochrome_batch(
+                    std::slice::from_ref(sprite),
+                    tiles,
+                    &mut Canvas::new(&mut single, 40, 20),
+                    region,
+                    &[],
+                );
+            }
+        });
+        assert_eq!(batched, single);
+
+        // Hidden cover skips completely covered glyph while keeping partially covered ones intact.
+        let hidden_cover = DamageRegion {
+            left: 10,
+            top: 0,
+            right: 22,
+            bottom: 12,
+        };
+        let mut culled = vec![0xff10_2030u32; 40 * 20];
+        atlas.with_tiles(40 * 20, |tiles| {
+            let mut glyphs = Glyphs::default();
+            glyphs.draw_monochrome_batch(
+                &sprites,
+                tiles,
+                &mut Canvas::new(&mut culled, 40, 20),
+                region,
+                &[hidden_cover],
+            );
+        });
+        // Glyph 0 (2..8) is visible and identical to unculled.
+        for y in 2..8 {
+            for x in 2..8 {
+                assert_eq!(culled[y * 40 + x], batched[y * 40 + x]);
+            }
+        }
+        // Glyph 1 (12..18) lies completely inside `hidden_cover` and was skipped.
+        for y in 2..8 {
+            for x in 12..18 {
+                assert_eq!(culled[y * 40 + x], 0xff10_2030u32);
+            }
+        }
+        // Glyph 2 (20..26) only partially overlaps `hidden_cover` and is still drawn.
+        for y in 2..8 {
+            for x in 22..26 {
+                assert_eq!(culled[y * 40 + x], batched[y * 40 + x]);
+            }
+        }
+
+        // Narrow canvas (width 2 < BLOCK = 4) renders safely without panicking and matches cropped
+        // wide canvas bit-for-bit.
+        let mut narrow = vec![0xff10_2030u32; 2 * 10];
+        let narrow_region = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 10,
+        };
+        let narrow_sprite = MonochromeSprite {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(1.0)),
+                size(ScaledPixels(6.0), ScaledPixels(6.0)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(2.0), ScaledPixels(10.0)),
+                ),
+            },
+            ..sprites[0]
+        };
+        let mut wide = vec![0xff10_2030u32; 16 * 10];
+        atlas.with_tiles(16 * 10, |tiles| {
+            let mut glyphs = Glyphs::default();
+            glyphs.draw_monochrome_batch(
+                std::slice::from_ref(&narrow_sprite),
+                tiles,
+                &mut Canvas::new(&mut narrow, 2, 10),
+                narrow_region,
+                &[],
+            );
+            glyphs.draw_monochrome_batch(
+                std::slice::from_ref(&narrow_sprite),
+                tiles,
+                &mut Canvas::new(&mut wide, 16, 10),
+                narrow_region,
+                &[],
+            );
+        });
+        for y in 0..10 {
+            assert_eq!(&narrow[y * 2..y * 2 + 2], &wide[y * 16..y * 16 + 2]);
+        }
+
+        // Unit vs non-unit `transformed_bounds` matches `TransformationMatrix::transform_bounds`.
+        let sample_bounds = sprites[0].bounds;
+        assert_eq!(
+            transformed_bounds(&TransformationMatrix::unit(), sample_bounds),
+            TransformationMatrix::unit().transform_bounds(sample_bounds)
+        );
+        let shifted =
+            TransformationMatrix::unit().translate(point(ScaledPixels(3.5), ScaledPixels(-1.25)));
+        assert_eq!(
+            transformed_bounds(&shifted, sample_bounds),
+            shifted.transform_bounds(sample_bounds)
+        );
     }
 }
