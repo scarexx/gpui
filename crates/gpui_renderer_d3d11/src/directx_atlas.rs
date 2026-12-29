@@ -21,8 +21,8 @@ use gpui::{
 use crate::directx_devices::max_texture_dimension;
 
 const INITIAL_GLYPH_ROWS: DevicePixels = DevicePixels(128);
-const IMAGE_ROW_BYTES: usize = 512 * 4;
 const OPEN_SHELF_SLOTS: usize = 16;
+const RECENT_IMAGE_SHELVES: usize = 8;
 // A fixed row pitch per shelf slot lets neighbouring tiles append without moving earlier pixels.
 const MAX_SHELF_STRIP_PITCH: usize = 2048;
 const MAX_SHELF_STRIP_HEIGHT: i32 = 128;
@@ -46,6 +46,79 @@ pub(crate) enum GlyphUploads {
     Batched,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RecentImageShelf {
+    texture_id: AtlasTextureId,
+    bounds: Bounds<DevicePixels>,
+    shelf_height: DevicePixels,
+    was_staged: bool,
+    last_used_tick: u64,
+}
+
+#[derive(Default)]
+struct RecentImageShelves {
+    entries: [Option<RecentImageShelf>; RECENT_IMAGE_SHELVES],
+    tick: u64,
+}
+
+impl RecentImageShelves {
+    fn clear(&mut self) {
+        self.entries = [None; RECENT_IMAGE_SHELVES];
+    }
+
+    fn discard(&mut self, id: AtlasTextureId) {
+        for slot in &mut self.entries {
+            if slot.is_some_and(|entry| entry.texture_id == id) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Returns whether `tile` continues an active image shelf so multi-tile image uploads coalesce
+    /// while isolated single images skip the CPU staging copy.
+    fn follows(&mut self, tile: AtlasTile, shelf_height: DevicePixels) -> bool {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let bounds = tile.bounds;
+
+        if let Some(entry) = self.entries.iter_mut().flatten().find(|entry| {
+            if entry.texture_id != tile.texture_id || entry.shelf_height != shelf_height {
+                return false;
+            }
+            let same_row =
+                entry.bounds.top() == bounds.top() && entry.bounds.right() == bounds.left();
+            let next_row =
+                entry.was_staged && entry.bounds.bottom() == bounds.top() && bounds.left().0 == 0;
+            same_row || next_row
+        }) {
+            entry.bounds = bounds;
+            entry.was_staged = true;
+            entry.last_used_tick = tick;
+            return true;
+        }
+
+        let target_slot = self
+            .entries
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.map_or(0, |entry| entry.last_used_tick))
+                    .map_or(0, |(index, _)| index)
+            });
+        self.entries[target_slot] = Some(RecentImageShelf {
+            texture_id: tile.texture_id,
+            bounds,
+            shelf_height,
+            was_staged: false,
+            last_used_tick: tick,
+        });
+        false
+    }
+}
+
 struct DirectXAtlasTextures {
     glyph_uploads: GlyphUploads,
     device: ID3D11Device,
@@ -53,11 +126,7 @@ struct DirectXAtlasTextures {
     storage: AtlasTextureStorage<DirectXAtlasTexture>,
     max_size: Size<DevicePixels>,
     changes: AtlasChanges,
-    image_strip: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
-    strip_bytes: Vec<u8>,
-    image_strip_frame_peak_bytes: usize,
-    image_strip_retention: BufferRetention,
-    last_image: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
+    recent_images: RecentImageShelves,
     shelf_strips: ShelfUploadStaging,
     #[cfg(test)]
     upload_count: usize,
@@ -113,11 +182,7 @@ impl DirectXAtlas {
                 storage: AtlasTextureStorage::default(),
                 max_size: max_texture_size(device),
                 changes: AtlasChanges::default(),
-                image_strip: None,
-                strip_bytes: Vec::new(),
-                image_strip_frame_peak_bytes: 0,
-                image_strip_retention: BufferRetention::default(),
-                last_image: None,
+                recent_images: RecentImageShelves::default(),
                 shelf_strips: ShelfUploadStaging::default(),
                 #[cfg(test)]
                 upload_count: 0,
@@ -147,7 +212,7 @@ impl DirectXAtlas {
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
         let mut state = self.state.borrow_mut();
-        state.backend.last_image = None;
+        state.backend.recent_images.discard(id);
         state.backend.flush_texture(id);
         let texture = state.backend.storage.get(id)?;
         Some([Some(texture.backing.view.clone())])
@@ -182,11 +247,7 @@ impl DirectXAtlas {
             textures.storage.clear();
             textures.max_size = max_texture_size(device);
             textures.changes = AtlasChanges::Everything;
-            textures.image_strip = None;
-            textures.strip_bytes = Vec::new();
-            textures.image_strip_frame_peak_bytes = 0;
-            textures.image_strip_retention.reset();
-            textures.last_image = None;
+            textures.recent_images.clear();
             textures.shelf_strips.clear();
             textures.shelf_strips.release();
         });
@@ -199,8 +260,7 @@ impl DirectXAtlas {
 
     #[cfg(test)]
     pub(crate) fn staging_buffer_bytes(&self) -> usize {
-        let backend = &self.state.borrow().backend;
-        backend.strip_bytes.capacity() + backend.shelf_strips.capacity_bytes()
+        self.state.borrow().backend.shelf_strips.capacity_bytes()
     }
 
     #[cfg(test)]
@@ -243,21 +303,18 @@ impl AtlasBackend for DirectXAtlasTextures {
         };
         let pitch = shelf_strip_pitch(texture_width, pixel_bytes);
 
-        if is_image
-            && kind == AtlasTextureKind::Polychrome
-            && size.width.0 <= 128
-            && size.height.0 <= 64
-            && self.follows_image(tile)
-        {
-            self.stage_image(tile, &bytes[..required]);
-        } else if self.glyph_uploads == GlyphUploads::Batched
+        let can_stage_shelf = self.glyph_uploads == GlyphUploads::Batched
             && !dedicated
-            && !is_image
             && shelf_height.0 > 0
             && shelf_height.0 <= MAX_SHELF_STRIP_HEIGHT
             && tile.bounds.size.height <= shelf_height
-            && row_bytes <= pitch / 2
-        {
+            && row_bytes <= pitch / 2;
+        let stage_tile = can_stage_shelf
+            && (!is_image
+                || (kind == AtlasTextureKind::Polychrome
+                    && self.recent_images.follows(tile, shelf_height)));
+
+        if stage_tile {
             let mut uploader = AtlasUploadContext {
                 storage: &self.storage,
                 device_context: &self.device_context,
@@ -298,12 +355,7 @@ impl AtlasBackend for DirectXAtlasTextures {
         };
         texture.page.deallocate(tile.tile_id, tile.bounds.size);
         if texture.page.is_unreferenced() {
-            if self.image_strip.is_some_and(|(target, _)| target == id) {
-                self.image_strip = None;
-            }
-            if self.last_image.is_some_and(|(target, _)| target == id) {
-                self.last_image = None;
-            }
+            self.recent_images.discard(id);
             self.shelf_strips.discard(id);
             self.storage.remove_slot(id);
             self.changes.add_texture(id);
@@ -332,43 +384,20 @@ impl AtlasBackend for DirectXAtlasTextures {
 impl DirectXAtlasTextures {
     fn finish_frame(&mut self) {
         self.flush_all_strips();
-        self.last_image = None;
-        self.shrink_staging_buffers();
-    }
-
-    fn shrink_staging_buffers(&mut self) {
-        let image_peak = std::mem::take(&mut self.image_strip_frame_peak_bytes);
-        let image_capacity = self.strip_bytes.capacity();
-        if let Some(target_bytes) = self.image_strip_retention.shrink_target(
-            image_peak,
-            image_capacity,
-            MAX_IDLE_BUFFER_BYTES,
-        ) {
-            if target_bytes == 0 {
-                self.strip_bytes = Vec::new();
-            } else if let Some(target) = rounded_shrink_target(target_bytes, image_capacity) {
-                self.strip_bytes = Vec::with_capacity(target);
-            }
-        }
+        self.recent_images.clear();
         self.shelf_strips.finish_frame();
     }
 
     fn release_staging_buffers(&mut self) -> bool {
-        let had_staged = self.image_strip.is_some() || self.shelf_strips.has_active_slots();
+        let had_staged = self.shelf_strips.has_active_slots();
         self.flush_all_strips();
-        self.last_image = None;
-        let had_bytes = self.strip_bytes.capacity() > 0 || self.shelf_strips.capacity_bytes() > 0;
-        self.strip_bytes = Vec::new();
-        self.image_strip_frame_peak_bytes = 0;
-        self.image_strip_retention.reset();
+        self.recent_images.clear();
+        let had_bytes = self.shelf_strips.capacity_bytes() > 0;
         self.shelf_strips.release();
         had_staged || had_bytes
     }
 
     fn flush_texture(&mut self, id: AtlasTextureId) {
-        if self.image_strip.is_some_and(|(target, _)| target == id) {
-            self.flush_image_strip();
-        }
         let mut uploader = AtlasUploadContext {
             storage: &self.storage,
             device_context: &self.device_context,
@@ -379,7 +408,6 @@ impl DirectXAtlasTextures {
     }
 
     fn flush_all_strips(&mut self) {
-        self.flush_image_strip();
         let mut uploader = AtlasUploadContext {
             storage: &self.storage,
             device_context: &self.device_context,
@@ -387,66 +415,6 @@ impl DirectXAtlasTextures {
             upload_count: &mut self.upload_count,
         };
         self.shelf_strips.flush_all(&mut uploader);
-    }
-
-    fn follows_image(&mut self, tile: AtlasTile) -> bool {
-        let bounds = tile.bounds;
-        let Some((id, last)) = self.last_image.replace((tile.texture_id, bounds)) else {
-            return false;
-        };
-        if id != tile.texture_id || last.size.height != bounds.size.height {
-            return false;
-        }
-        let same_row = last.top() == bounds.top() && last.right() == bounds.left();
-        let next_row =
-            self.image_strip.is_some() && last.bottom() == bounds.top() && bounds.left().0 == 0;
-        same_row || next_row
-    }
-
-    fn stage_image(&mut self, tile: AtlasTile, bytes: &[u8]) {
-        let row_bytes = tile.bounds.size.width.0 as usize * 4;
-        let offset = if let Some((id, strip)) = &mut self.image_strip
-            && *id == tile.texture_id
-            && strip.right() == tile.bounds.left()
-            && strip.top() == tile.bounds.top()
-            && strip.size.height == tile.bounds.size.height
-            && strip.size.width.0 as usize * 4 + row_bytes <= IMAGE_ROW_BYTES
-        {
-            let offset = strip.size.width.0 as usize * 4;
-            strip.size.width += tile.bounds.size.width;
-            offset
-        } else {
-            self.flush_image_strip();
-            self.image_strip = Some((tile.texture_id, tile.bounds));
-            let length = IMAGE_ROW_BYTES * tile.bounds.size.height.0 as usize;
-            if self.strip_bytes.len() < length {
-                self.strip_bytes
-                    .reserve_exact(length - self.strip_bytes.len());
-                self.strip_bytes.resize(length, 0);
-            }
-            0
-        };
-        let length = IMAGE_ROW_BYTES * tile.bounds.size.height.0 as usize;
-        self.image_strip_frame_peak_bytes = self.image_strip_frame_peak_bytes.max(length);
-        for (row, src) in self
-            .strip_bytes
-            .chunks_exact_mut(IMAGE_ROW_BYTES)
-            .zip(bytes.chunks_exact(row_bytes))
-        {
-            row[offset..offset + row_bytes].copy_from_slice(src);
-        }
-    }
-
-    fn flush_image_strip(&mut self) {
-        if let Some((id, bounds)) = self.image_strip.take() {
-            let mut uploader = AtlasUploadContext {
-                storage: &self.storage,
-                device_context: &self.device_context,
-                #[cfg(test)]
-                upload_count: &mut self.upload_count,
-            };
-            uploader.upload(id, bounds, &self.strip_bytes, IMAGE_ROW_BYTES as u32);
-        }
     }
 
     fn allocate(
@@ -1118,16 +1086,18 @@ mod tests {
     #[test]
     fn separate_images_skip_the_copy() {
         let atlas = create_atlas();
-        for index in 1..=8 {
-            let size = Size::new(
-                DevicePixels(64),
-                DevicePixels(if index % 2 == 0 { 32 } else { 64 }),
-            );
-            insert_tile(&atlas, make_image_key(index), size);
+        // Distinct shelf heights with one isolated image per shelf must upload directly without
+        // allocating CPU staging storage.
+        for (index, height) in [24i32, 32, 48, 64, 80, 96, 112, 128]
+            .into_iter()
+            .enumerate()
+        {
+            let size = Size::new(DevicePixels(64), DevicePixels(height));
+            insert_tile(&atlas, make_image_key(index + 1), size);
         }
         let state = atlas.state.borrow();
-        assert!(state.backend.image_strip.is_none());
-        assert!(state.backend.strip_bytes.is_empty());
+        assert!(!state.backend.shelf_strips.has_active_slots());
+        assert_eq!(state.backend.shelf_strips.capacity_bytes(), 0);
     }
 
     #[test]
@@ -1140,31 +1110,36 @@ mod tests {
             })
         };
         let single = insert(0, 17)?.unwrap();
-        assert!(atlas.state.borrow().backend.strip_bytes.is_empty());
+        assert_eq!(atlas.staging_buffer_bytes(), 0);
         let first = insert(1, 37)?.unwrap();
         assert_eq!(single.texture_id, first.texture_id);
         let next = insert(2, 91)?.unwrap();
         assert_eq!(first.texture_id, next.texture_id);
         {
             let state = atlas.state.borrow();
-            let (id, bounds) = state.backend.image_strip.unwrap();
-            assert_eq!(id, first.texture_id);
-            assert_eq!(bounds.origin, first.bounds.origin);
-            assert_eq!(bounds.size, Size::new(DevicePixels(128), DevicePixels(64)));
-            for row in state
+            let active_slot = state
                 .backend
-                .strip_bytes
-                .chunks_exact(IMAGE_ROW_BYTES)
-                .take(64)
-            {
+                .shelf_strips
+                .slots
+                .iter()
+                .find(|slot| slot.active.is_some())
+                .expect("adjacent images should be staged in a shelf slot");
+            let active = active_slot.active.unwrap();
+            assert_eq!(active.texture_id, first.texture_id);
+            assert_eq!(active.origin, first.bounds.origin);
+            assert_eq!(active.width, DevicePixels(128));
+            assert_eq!(active.height, DevicePixels(64));
+            let slot_bytes = &state.backend.shelf_strips.bytes
+                [active_slot.buffer_offset..active_slot.buffer_offset + active_slot.reserved_len];
+            for row in slot_bytes.chunks_exact(active.pitch).take(64) {
                 assert_eq!(&row[..256], &[37; 256]);
                 assert_eq!(&row[256..512], &[91; 256]);
             }
         }
         assert!(atlas.get_texture_view(first.texture_id).is_some());
-        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(!atlas.state.borrow().backend.shelf_strips.has_active_slots());
         insert(3, 73)?;
-        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(!atlas.state.borrow().backend.shelf_strips.has_active_slots());
         Ok(())
     }
 
@@ -1175,14 +1150,14 @@ mod tests {
         let small = Size::new(DevicePixels(64), DevicePixels(64));
         insert_tile(&atlas, make_image_key(2), small);
         let first = insert_tile(&atlas, key.clone(), small);
-        assert!(atlas.state.borrow().backend.image_strip.is_some());
+        assert!(atlas.state.borrow().backend.shelf_strips.has_active_slots());
         atlas.remove(&key);
         atlas.remove(&make_image_key(2));
-        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(!atlas.state.borrow().backend.shelf_strips.has_active_slots());
         let next = insert_tile(&atlas, key, small);
         assert_eq!(first.texture_id, next.texture_id);
         insert_tile(&atlas, make_image_key(3), small);
-        assert!(atlas.state.borrow().backend.image_strip.is_some());
+        assert!(atlas.state.borrow().backend.shelf_strips.has_active_slots());
         let replacement = create_atlas();
         let state = replacement.state.borrow();
         atlas.handle_device_lost(
@@ -1190,7 +1165,7 @@ mod tests {
             &state.backend.device_context,
             GlyphUploads::Batched,
         );
-        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(!atlas.state.borrow().backend.shelf_strips.has_active_slots());
         assert!(atlas.get_texture_view(next.texture_id).is_none());
     }
 
@@ -1512,11 +1487,11 @@ mod tests {
             atlas.staging_buffer_bytes() > 0,
             "adjacent small images should populate the CPU strip staging buffer"
         );
-        assert!(atlas.state.borrow().backend.image_strip.is_some());
+        assert!(atlas.state.borrow().backend.shelf_strips.has_active_slots());
 
         atlas.trim_tile_index();
         assert_eq!(atlas.staging_buffer_bytes(), 0);
-        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(!atlas.state.borrow().backend.shelf_strips.has_active_slots());
         assert!(
             !atlas.release_staging_buffers(),
             "repeating release_staging_buffers should be a no-op"
@@ -1877,6 +1852,49 @@ mod tests {
         }
         assert_eq!(atlas.upload_count(), 2);
         assert_eq!(atlas.staging_buffer_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_shelf_interleaved_images_coalesce_uploads_and_preserve_pixels() -> anyhow::Result<()> {
+        let atlas = create_atlas();
+        let shapes = [(24i32, 24i32), (32, 32), (48, 48), (64, 64), (96, 96)];
+        let mut inserted = Vec::new();
+        for index in 0..40usize {
+            let (w, h) = shapes[index % shapes.len()];
+            let size = Size::new(DevicePixels(w), DevicePixels(h));
+            let pattern = make_tile_pattern(index as u8 + 3, w, h, 4);
+            let tile = atlas
+                .get_or_insert_with(make_image_key(index + 1), &mut || {
+                    Ok(Some((size, Cow::Owned(pattern.clone()))))
+                })?
+                .expect("image tile");
+            inserted.push((tile, pattern));
+        }
+
+        // First tile on each of the 5 shelves uploads directly (5); the remaining 35 interleaved
+        // tiles stage into open shelf slots until the page is sampled.
+        assert!(
+            atlas.upload_count() <= shapes.len() + 2,
+            "expected interleaved small images to stay staged across shelves, got {} uploads",
+            atlas.upload_count()
+        );
+
+        let mut textures = std::collections::HashMap::new();
+        for &(tile, _) in &inserted {
+            textures
+                .entry(tile.texture_id)
+                .or_insert_with(|| readback_texture(&atlas, tile.texture_id));
+        }
+        assert!(
+            atlas.upload_count() <= shapes.len() * 3,
+            "expected coalesced uploads for 40 interleaved images across 5 shelves, got {}",
+            atlas.upload_count()
+        );
+        for (tile, expected) in &inserted {
+            let (size, pixels) = &textures[&tile.texture_id];
+            assert_tile_pixels(*size, pixels, *tile, expected);
+        }
         Ok(())
     }
 }
